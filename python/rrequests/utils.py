@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import netrc
 import os
 import re
 from collections.abc import Iterable, Iterator, Mapping
@@ -12,10 +13,54 @@ from .cookies import RequestsCookieJar, cookiejar_from_dict
 from .exceptions import InvalidHeader
 from .structures import CaseInsensitiveDict
 
+NETRC_FILES = (".netrc", "_netrc")
 UNRESERVED_SET = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
 )
 _HEADER_ILLEGAL_RE = re.compile(r"[\r\n]")
+
+
+def get_netrc_auth(
+    url: str, raise_errors: bool = False
+) -> tuple[str, str] | None:
+    """Returns HTTP Basic auth credentials from ~/.netrc for the target host."""
+    netrc_file = os.environ.get("NETRC")
+    locations = (netrc_file,) if netrc_file else tuple(f"~/{f}" for f in NETRC_FILES)
+
+    netrc_path: str | None = None
+    for loc in locations:
+        try:
+            expanded = os.path.expanduser(loc)
+        except KeyError:
+            return None
+        if os.path.exists(expanded):
+            netrc_path = expanded
+            break
+
+    if netrc_path is None:
+        return None
+
+    parsed = urlparse(url)
+    host = parsed.hostname
+    if not host:
+        return None
+
+    try:
+        authenticators = netrc.netrc(netrc_path).authenticators(host)
+    except (netrc.NetrcParseError, OSError):
+        if raise_errors:
+            raise
+        return None
+
+    if authenticators is None:
+        return None
+
+    login_idx = 0 if authenticators[0] else 1
+    username = authenticators[login_idx]
+    password = authenticators[2]
+    if username is None or password is None:
+        return None
+    return (username, password)
 
 
 def default_user_agent(name: str = "rrequests") -> str:

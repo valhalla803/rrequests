@@ -10,7 +10,20 @@ from __future__ import annotations
 import logging
 from logging import NullHandler
 
-from . import adapters, auth, cookies, exceptions, hooks, models, sessions, structures, utils
+from . import (
+    adapters,
+    auth,
+    certs,
+    cookies,
+    exceptions,
+    help,
+    hooks,
+    models,
+    packages,
+    sessions,
+    structures,
+    utils,
+)
 from .__version__ import (
     __author__,
     __copyright__,
@@ -20,6 +33,7 @@ from .__version__ import (
     __url__,
     __version__,
 )
+from .adapters import HTTPAdapter, Retry
 from .api import (
     adelete,
     aget,
@@ -58,6 +72,7 @@ from .exceptions import (
     JSONDecodeError,
     ReadTimeout,
     RequestException,
+    RetryError,
     Timeout,
     TooManyRedirects,
     URLRequired,
@@ -74,6 +89,7 @@ __all__ = (
     "AsyncSession",
     "ConnectionError",
     "ConnectTimeout",
+    "HTTPAdapter",
     "HTTPError",
     "JSONDecodeError",
     "PreparedRequest",
@@ -81,6 +97,8 @@ __all__ = (
     "Request",
     "RequestException",
     "Response",
+    "Retry",
+    "RetryError",
     "Session",
     "Timeout",
     "TooManyRedirects",
@@ -98,6 +116,7 @@ __all__ = (
     "auth",
     "auto_async",
     "auto_async_mode",
+    "certs",
     "codes",
     "cookies",
     "delete",
@@ -106,10 +125,12 @@ __all__ = (
     "get",
     "get_max_concurrency",
     "head",
+    "help",
     "hooks",
     "map_concurrent",
     "models",
     "options",
+    "packages",
     "patch",
     "post",
     "put",

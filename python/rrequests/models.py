@@ -6,14 +6,13 @@ import io
 import json as _stdlib_json
 from collections.abc import AsyncIterator, Callable, Generator, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 from . import _core
 from .auth import HTTPBasicAuth
 from .cookies import RequestsCookieJar, apply_set_cookie_headers, build_cookie_header, merge_cookies
 from .exceptions import (
     HTTPError,
-    InvalidHeader,
     InvalidSchema,
     InvalidURL,
     JSONDecodeError,
@@ -23,6 +22,7 @@ from .hooks import default_hooks, dispatch_hook
 from .structures import CaseInsensitiveDict
 from .utils import (
     check_header_validity,
+    get_auth_from_url,
     guess_filename,
     iter_slices,
     parse_header_links,
@@ -109,6 +109,79 @@ def _encode_multipart_fields(
     return fields
 
 
+class RawStream(io.RawIOBase):
+    """File-like raw response stream compatible with shutil.copyfileobj(r.raw, dst)."""
+
+    def __init__(self, response: Response) -> None:
+        self._response = response
+        self._buffer = bytearray()
+        self._iter: Iterator[bytes] | None = None
+        self._eof = False
+        self.decode_content = True
+
+    @property
+    def status(self) -> int:
+        return self._response.status_code
+
+    @property
+    def reason(self) -> str:
+        return self._response.reason
+
+    @property
+    def headers(self) -> CaseInsensitiveDict[str]:
+        return self._response.headers
+
+    def readable(self) -> bool:
+        return not self.closed
+
+    def _ensure_iter(self, chunk_size: int = 8192) -> Iterator[bytes]:
+        if self._iter is None:
+            self._iter = self._response.iter_content(chunk_size=chunk_size)
+        return self._iter
+
+    def read(self, size: int | None = -1) -> bytes:
+        if self.closed:
+            return b""
+        if size is None or size < 0:
+            chunks = [bytes(self._buffer)] if self._buffer else []
+            self._buffer.clear()
+            if not self._eof:
+                for chunk in self._ensure_iter():
+                    chunks.append(chunk)
+                self._eof = True
+            return b"".join(chunks)
+
+        if size == 0:
+            return b""
+
+        while len(self._buffer) < size and not self._eof:
+            it = self._ensure_iter(max(size, 8192))
+            try:
+                chunk = next(it)
+            except StopIteration:
+                self._eof = True
+                break
+            self._buffer.extend(chunk)
+
+        out = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return out
+
+    def readinto(self, b: Any) -> int:
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
+    def stream(self, amt: int = 65536, decode_content: bool | None = None) -> Iterator[bytes]:
+        return self._response.iter_content(chunk_size=amt)
+
+    def close(self) -> None:
+        if not self.closed:
+            super().close()
+            self._response.close()
+
+
 class RequestHooksMixin:
     hooks: dict[str, list[Callable[..., Any]]]
 
@@ -186,16 +259,16 @@ class PreparedRequest(RequestHooksMixin):
         self.url: str | None = None
         self.headers: CaseInsensitiveDict[str] = CaseInsensitiveDict()
         self._cookies: RequestsCookieJar | None = None
-        self.body: bytes | str | None = None
+        self.body: Any = None
         self.hooks = default_hooks()
         self._body_position: int | None = None
 
-        # Native fast-path payload fields populated alongside standard body.
         self._native_body_bytes: bytes | None = None
         self._native_form_fields: list[tuple[str, str]] | None = None
         self._native_json_obj: Any = None
         self._has_native_json: bool = False
         self._native_multipart: list[tuple[Any, ...]] | None = None
+        self._native_stream_body: Any = None
 
     def prepare(
         self,
@@ -239,6 +312,7 @@ class PreparedRequest(RequestHooksMixin):
         p._native_multipart = (
             list(self._native_multipart) if self._native_multipart is not None else None
         )
+        p._native_stream_body = self._native_stream_body
         return p
 
     @property
@@ -302,6 +376,7 @@ class PreparedRequest(RequestHooksMixin):
         self._native_json_obj = None
         self._has_native_json = False
         self._native_multipart = None
+        self._native_stream_body = None
         self.body = None
 
         if not data and json is not None:
@@ -331,9 +406,9 @@ class PreparedRequest(RequestHooksMixin):
             self.body = raw
             self._native_body_bytes = raw
         elif hasattr(data, "read"):
-            raw = _read_file_bytes(data)
-            self.body = raw
-            self._native_body_bytes = raw
+            # Stream file-like objects chunk-by-chunk directly in Rust.
+            self.body = data
+            self._native_stream_body = data
         elif isinstance(data, (Mapping, list, tuple)):
             pairs: list[tuple[str, str]] = []
             items = data.items() if isinstance(data, Mapping) else data
@@ -350,23 +425,19 @@ class PreparedRequest(RequestHooksMixin):
             if "content-type" not in self.headers:
                 self.headers["Content-Type"] = "application/x-www-form-urlencoded"
         elif hasattr(data, "__iter__"):
-            chunks: list[bytes] = []
-            for item in data:
-                if isinstance(item, bytes):
-                    chunks.append(item)
-                elif isinstance(item, str):
-                    chunks.append(item.encode("utf-8"))
-                else:
-                    chunks.append(bytes(item))
-            raw = b"".join(chunks)
-            self.body = raw
-            self._native_body_bytes = raw
+            # Stream generators and custom iterables with chunked transfer encoding.
+            self.body = data
+            self._native_stream_body = data
         else:
             raw = str(data).encode("utf-8")
             self.body = raw
             self._native_body_bytes = raw
 
     def prepare_auth(self, auth: Any, url: str | None = "") -> None:
+        if auth is None:
+            target = self.url or url or ""
+            url_auth = get_auth_from_url(target)
+            auth = url_auth if any(url_auth) else None
         if auth is None:
             return
         if isinstance(auth, tuple) and len(auth) == 2:
@@ -397,7 +468,7 @@ class Response:
     """HTTP response backed by Rust NativeResponse.
 
     Supports synchronous access, transparent auto_async lazy resolution,
-    and direct `await response` inside asyncio coroutines.
+    direct `await response` inside asyncio coroutines, `r.raw`, and pickling.
     """
 
     def __init__(
@@ -406,11 +477,13 @@ class Response:
         request: PreparedRequest | None = None,
         session: Session | None = None,
         hooks: dict[str, list[Callable[..., Any]]] | None = None,
+        send_kwargs: dict[str, Any] | None = None,
     ) -> None:
         self._native = native
         self.request = request
         self._session = session
         self._hooks = hooks
+        self._send_kwargs: dict[str, Any] = send_kwargs or {}
         self._metadata_synced = False
         self._status_code: int | None = None
         self._reason: str = ""
@@ -422,7 +495,68 @@ class Response:
         self._encoding: str | None = None
         self._content_cache: bytes | None = None
         self._content_consumed: bool = False
-        self.raw: Any = None
+        self._raw_stream: RawStream | None = None
+
+    def _snapshot(self) -> Response:
+        """Creates a detached copy of this resolved response (used for auth retry history)."""
+        snap = Response()
+        snap._metadata_synced = True
+        snap._status_code = self._status_code
+        snap._reason = self._reason
+        snap._url = self._url
+        snap._headers = self._headers.copy()
+        snap._cookies = self._cookies.copy()
+        snap._elapsed = self._elapsed
+        snap._history = list(self._history)
+        snap._encoding = self._encoding
+        snap._content_cache = self.content
+        snap._content_consumed = True
+        snap.request = self.request
+        return snap
+
+    def _adopt(self, other: Response) -> None:
+        """Replaces this response's state in-place with another resolved response."""
+        self._native = other._native
+        self.request = other.request
+        self._metadata_synced = other._metadata_synced
+        self._status_code = other._status_code
+        self._reason = other._reason
+        self._url = other._url
+        self._headers = other._headers
+        self._cookies = other._cookies
+        self._elapsed = other._elapsed
+        self._history = other._history
+        self._encoding = other._encoding
+        self._content_cache = other._content_cache
+        self._content_consumed = other._content_consumed
+        self._raw_stream = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        self._sync_metadata()
+        content = self.content if not self._content_consumed else (self._content_cache or b"")
+        return {
+            "_status_code": self._status_code,
+            "_reason": self._reason,
+            "_url": self._url,
+            "_headers": self._headers,
+            "_cookies": self._cookies,
+            "_elapsed": self._elapsed,
+            "_history": self._history,
+            "_encoding": self._encoding,
+            "_content_cache": content,
+            "_content_consumed": True,
+            "request": self.request,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self._native = None
+        self._session = None
+        self._hooks = None
+        self._send_kwargs = {}
+        self._metadata_synced = True
+        self._raw_stream = None
+        for key, value in state.items():
+            setattr(self, key, value)
 
     @property
     def is_ready(self) -> bool:
@@ -431,7 +565,7 @@ class Response:
             return True
         return self._native.is_ready
 
-    def _sync_metadata(self) -> None:
+    def _sync_metadata(self, *, run_hooks: bool = True) -> None:
         if self._metadata_synced or self._native is None:
             return
         self._native.resolve()
@@ -452,7 +586,7 @@ class Response:
         self._history = []
         for hop_native in self._native.history:
             hop = Response(native=hop_native, request=self.request, session=self._session)
-            hop._sync_metadata()
+            hop._sync_metadata(run_hooks=False)
             self._history.append(hop)
 
         set_cookies = self._native.set_cookies
@@ -463,14 +597,28 @@ class Response:
 
         self._metadata_synced = True
 
-        if self._hooks:
-            dispatch_hook("response", self._hooks, self)
+        if run_hooks and self._hooks:
+            hooks = self._hooks
+            self._hooks = None
+            dispatch_hook("response", hooks, self, **self._send_kwargs)
 
     def __await__(self) -> Generator[Any, None, Response]:
         async def _await_self() -> Response:
             if self._native is not None and not self._metadata_synced:
                 await self._native.resolve_async()
-                self._sync_metadata()
+                self._sync_metadata(run_hooks=False)
+                if self._hooks:
+                    hooks = self._hooks
+                    self._hooks = None
+                    for hook in hooks.get("response", []):
+                        owner = getattr(hook, "__self__", None)
+                        async_fn = getattr(owner, "handle_401_async", None)
+                        if async_fn is not None and getattr(hook, "__name__", "") == "handle_401":
+                            await async_fn(self, **self._send_kwargs)
+                        else:
+                            res = hook(self, **self._send_kwargs)
+                            if hasattr(res, "__await__"):
+                                await res
             return self
 
         return _await_self().__await__()
@@ -498,6 +646,13 @@ class Response:
 
     def __iter__(self) -> Iterator[bytes]:
         return self.iter_content(128)
+
+    @property
+    def raw(self) -> RawStream:
+        """File-like raw stream interface compatible with shutil.copyfileobj(r.raw, f)."""
+        if self._raw_stream is None:
+            self._raw_stream = RawStream(self)
+        return self._raw_stream
 
     @property
     def status_code(self) -> int:
@@ -562,10 +717,14 @@ class Response:
 
     @property
     def apparent_encoding(self) -> str:
-        data = self.content
+        """Detects character encoding using Mozilla's chardetng algorithm in Rust."""
+        self._sync_metadata()
+        if self._native is not None:
+            return self._native.apparent_encoding
+        data = self._content_cache or b""
         try:
             data.decode("utf-8")
-            return "utf-8"
+            return "UTF-8"
         except UnicodeDecodeError:
             return "ISO-8859-1"
 
@@ -589,8 +748,6 @@ class Response:
     def next(self) -> PreparedRequest | None:
         if not self.is_redirect or self.request is None:
             return None
-        from urllib.parse import urljoin
-
         loc = self.headers["location"]
         nxt = self.request.copy()
         nxt.url = urljoin(self.url, loc)
@@ -635,29 +792,29 @@ class Response:
 
     async def aread(self) -> bytes:
         """Asynchronously reads and caches the full response body."""
+        await self
         if self._content_cache is not None:
             return self._content_cache
         if self._native is None:
             return b""
         data = await self._native.aread()
-        self._sync_metadata()
         self._content_cache = data
         self._content_consumed = True
         return data
 
     async def atext(self) -> str:
         """Asynchronously reads and decodes the response text."""
+        await self
         if self._content_cache is not None:
             enc = self._encoding or "utf-8"
             return self._content_cache.decode(enc, errors="replace")
         if self._native is None:
             return ""
-        txt = await self._native.atext(self._encoding)
-        self._sync_metadata()
-        return txt
+        return await self._native.atext(self._encoding)
 
     async def ajson(self, **kwargs: Any) -> Any:
         """Asynchronously reads and parses the JSON response body."""
+        await self
         if kwargs:
             txt = await self.atext()
             try:
@@ -666,9 +823,7 @@ class Response:
                 raise JSONDecodeError(str(e), txt, 0) from e
         if self._native is None:
             raise JSONDecodeError("Empty response", "", 0)
-        val = await self._native.ajson()
-        self._sync_metadata()
-        return val
+        return await self._native.ajson()
 
     def iter_content(
         self, chunk_size: int | None = 1, decode_unicode: bool = False

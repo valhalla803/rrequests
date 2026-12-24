@@ -55,7 +55,7 @@ class HTTPProxyAuth(HTTPBasicAuth):
 
 
 class HTTPDigestAuth(AuthBase):
-    """Attaches HTTP Digest Authentication to the given request."""
+    """Attaches HTTP Digest Authentication (supports sync, auto_async, and asyncio)."""
 
     def __init__(self, username: str, password: str) -> None:
         self.username = username
@@ -117,8 +117,7 @@ class HTTPDigestAuth(AuthBase):
         if not qop:
             respdig = hash_fn(f"{ha1}:{nonce}:{ha2}")
         else:
-            qop_val = "auth"
-            respdig = hash_fn(f"{ha1}:{nonce}:{ncvalue}:{cnonce}:{qop_val}:{ha2}")
+            respdig = hash_fn(f"{ha1}:{nonce}:{ncvalue}:{cnonce}:auth:{ha2}")
 
         header = (
             f'username="{self.username}", realm="{realm}", nonce="{nonce}", '
@@ -132,30 +131,58 @@ class HTTPDigestAuth(AuthBase):
             header += f', qop="auth", nc={ncvalue}, cnonce="{cnonce}"'
         return f"Digest {header}"
 
-    def handle_401(self, r: Response, **kwargs: Any) -> Response:
+    def _prepare_retry(self, r: Response) -> PreparedRequest | None:
+        self._init_state()
         if r.status_code != 401 or self._thread_local.num_401_calls >= 2:
             self._thread_local.num_401_calls = 1
-            return r
+            return None
 
         auth_header = r.headers.get("www-authenticate", "")
         match = re.search(r"digest\s+(.*)", auth_header, flags=re.IGNORECASE)
         if not match:
-            return r
+            return None
 
         self._thread_local.chal = parse_dict_header(match.group(1))
         self._thread_local.num_401_calls += 1
 
         if r.request is None or r._session is None:
-            return r
+            return None
 
         prep = r.request.copy()
+        prep.deregister_hook("response", self.handle_401)
         digest = self.build_digest_header(prep.method or "GET", prep.url or "")
         if not digest:
-            return r
+            return None
         prep.headers["Authorization"] = digest
-        retried = r._session.send(prep, **kwargs)
-        retried.history.insert(0, r)
-        return retried
+        return prep
+
+    def handle_401(self, r: Response, **kwargs: Any) -> Response:
+        prep = self._prepare_retry(r)
+        if prep is None or r._session is None:
+            return r
+
+        send_kwargs = dict(r._send_kwargs)
+        send_kwargs.update(kwargs)
+        send_kwargs["auto_async"] = False
+        retried = r._session.send(prep, **send_kwargs)
+        retried.history.insert(0, r._snapshot())
+        r._adopt(retried)
+        self._thread_local.num_401_calls = 1
+        return r
+
+    async def handle_401_async(self, r: Response, **kwargs: Any) -> Response:
+        prep = self._prepare_retry(r)
+        if prep is None or r._session is None:
+            return r
+
+        send_kwargs = dict(r._send_kwargs)
+        send_kwargs.update(kwargs)
+        send_kwargs["auto_async"] = True
+        retried = await r._session.send(prep, **send_kwargs)
+        retried.history.insert(0, r._snapshot())
+        r._adopt(retried)
+        self._thread_local.num_401_calls = 1
+        return r
 
     def __call__(self, r: PreparedRequest) -> PreparedRequest:
         self._init_state()
