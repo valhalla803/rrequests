@@ -1,0 +1,7 @@
+__title__ = "rrequests"
+__description__ = "Drop-in replacement for Python requests built in Rust with auto-async and asyncio support."
+__url__ = "https://github.com/valhalla803/rrequests"
+__version__ = "0.1.0"
+__author__ = "valhalla803"
+__license__ = "Apache-2.0"
+__copyright__ = "Copyright 2026 valhalla803"

@@ -1,0 +1,403 @@
+from __future__ import annotations
+
+import os
+from collections import OrderedDict
+from collections.abc import Mapping
+from typing import Any
+
+from . import _core
+from .adapters import BaseAdapter, HTTPAdapter
+from .cookies import RequestsCookieJar, cookiejar_from_dict, merge_cookies
+from .exceptions import InvalidSchema
+from .hooks import default_hooks, dispatch_hook
+from .models import PreparedRequest, Request, Response
+from .structures import CaseInsensitiveDict
+from .utils import default_headers, resolve_proxies, to_key_val_list
+
+
+def merge_setting(
+    request_setting: Any,
+    session_setting: Any,
+    dict_class: type[Any] = OrderedDict,
+) -> Any:
+    if session_setting is None:
+        return request_setting
+    if request_setting is None:
+        return session_setting
+    if not (isinstance(session_setting, Mapping) and isinstance(request_setting, Mapping)):
+        return request_setting
+
+    merged = dict_class(to_key_val_list(session_setting))
+    merged.update(to_key_val_list(request_setting))
+    for k in [k for k, v in merged.items() if v is None]:
+        del merged[k]
+    return merged
+
+
+def merge_hooks(
+    request_hooks: dict[str, Any] | None,
+    session_hooks: dict[str, Any] | None,
+    dict_class: type[Any] = OrderedDict,
+) -> dict[str, Any]:
+    if session_hooks is None or session_hooks.get("response") == []:
+        return request_hooks or {}
+    if request_hooks is None or request_hooks.get("response") == []:
+        return session_hooks
+    return merge_setting(request_hooks, session_hooks, dict_class)
+
+
+def _split_timeout(
+    timeout: float | int | tuple[float | None, float | None] | None,
+) -> tuple[float | None, float | None]:
+    if timeout is None:
+        return None, None
+    if isinstance(timeout, tuple):
+        if len(timeout) != 2:
+            raise ValueError("timeout tuple must be (connect_timeout, read_timeout)")
+        c, r = timeout
+        return (
+            float(c) if c is not None else None,
+            float(r) if r is not None else None,
+        )
+    val = float(timeout)
+    return val, val
+
+
+_shared_native_client: _core.NativeClient | None = None
+
+
+def _get_shared_client() -> _core.NativeClient:
+    global _shared_native_client
+    if _shared_native_client is None:
+        _shared_native_client = _core.NativeClient()
+    return _shared_native_client
+
+
+class Session:
+    """Persistent HTTP session backed by a pooled Rust HTTP/2 client.
+
+    Supports both `with Session() as s:` and `async with Session() as s:`.
+    """
+
+    def __init__(
+        self,
+        *,
+        auto_async: bool | None = None,
+        _client: _core.NativeClient | None = None,
+    ) -> None:
+        self.headers: CaseInsensitiveDict[str] = default_headers()
+        self.auth: Any = None
+        self.proxies: dict[str, str] = {}
+        self.hooks: dict[str, Any] = default_hooks()
+        self.params: dict[str, Any] = {}
+        self.stream: bool = False
+        self.verify: bool | str = True
+        self.cert: str | tuple[str, str] | None = None
+        self.max_redirects: int = 30
+        self.trust_env: bool = True
+        self.cookies: RequestsCookieJar = cookiejar_from_dict({})
+        self.adapters: OrderedDict[str, BaseAdapter] = OrderedDict()
+        self.mount("https://", HTTPAdapter())
+        self.mount("http://", HTTPAdapter())
+
+        self._auto_async_override: bool | None = auto_async
+        self._owns_client: bool = _client is None
+        self._client: _core.NativeClient = _client if _client is not None else _core.NativeClient()
+
+    def _effective_auto_async(self, request_override: bool | None = None) -> bool:
+        if request_override is not None:
+            return request_override
+        if self._auto_async_override is not None:
+            return self._auto_async_override
+        import rrequests
+
+        return bool(rrequests.auto_async)
+
+    def __enter__(self) -> Session:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+    async def __aenter__(self) -> Session:
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        self.close()
+
+    def mount(self, prefix: str, adapter: BaseAdapter) -> None:
+        self.adapters[prefix] = adapter
+        keys_to_move = [k for k in self.adapters if len(k) < len(prefix)]
+        for key in keys_to_move:
+            self.adapters[key] = self.adapters.pop(key)
+
+    def get_adapter(self, url: str) -> BaseAdapter:
+        for prefix, adapter in self.adapters.items():
+            if url.lower().startswith(prefix.lower()):
+                return adapter
+        raise InvalidSchema(f"No connection adapters were found for {url!r}")
+
+    def prepare_request(self, request: Request) -> PreparedRequest:
+        cookies = request.cookies or {}
+        if not isinstance(cookies, RequestsCookieJar):
+            cookies = cookiejar_from_dict(cookies)
+
+        merged_cookies = merge_cookies(
+            merge_cookies(RequestsCookieJar(), self.cookies), cookies
+        )
+
+        auth = request.auth
+        if self.trust_env and not auth and not self.auth:
+            auth = None
+
+        p = PreparedRequest()
+        p.prepare(
+            method=(request.method or "GET").upper(),
+            url=request.url,
+            files=request.files,
+            data=request.data,
+            json=request.json,
+            headers=merge_setting(
+                request.headers, self.headers, dict_class=CaseInsensitiveDict
+            ),
+            params=merge_setting(request.params, self.params),
+            auth=merge_setting(auth, self.auth),
+            cookies=merged_cookies,
+            hooks=merge_hooks(request.hooks, self.hooks),
+        )
+        return p
+
+    def merge_environment_settings(
+        self,
+        url: str,
+        proxies: Mapping[str, str] | None,
+        stream: bool | None,
+        verify: bool | str | None,
+        cert: str | tuple[str, str] | None,
+    ) -> dict[str, Any]:
+        merged_proxies = resolve_proxies(
+            proxies, self.proxies, url, trust_env=self.trust_env
+        )
+        merged_verify = merge_setting(verify, self.verify)
+        if self.trust_env and merged_verify is True:
+            env_ca = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get(
+                "CURL_CA_BUNDLE"
+            )
+            if env_ca:
+                merged_verify = env_ca
+
+        return {
+            "proxies": merged_proxies,
+            "stream": merge_setting(stream, self.stream),
+            "verify": merged_verify,
+            "cert": merge_setting(cert, self.cert),
+        }
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        params: Any = None,
+        data: Any = None,
+        headers: Mapping[str, str] | None = None,
+        cookies: Any = None,
+        files: Any = None,
+        auth: Any = None,
+        timeout: float | int | tuple[float | None, float | None] | None = None,
+        allow_redirects: bool = True,
+        proxies: Mapping[str, str] | None = None,
+        hooks: dict[str, Any] | None = None,
+        stream: bool | None = None,
+        verify: bool | str | None = None,
+        cert: str | tuple[str, str] | None = None,
+        json: Any = None,
+        *,
+        auto_async: bool | None = None,
+    ) -> Response:
+        req = Request(
+            method=method.upper(),
+            url=url,
+            headers=headers,
+            files=files,
+            data=data or {},
+            json=json,
+            params=params or {},
+            auth=auth,
+            cookies=cookies,
+            hooks=hooks,
+        )
+        prep = self.prepare_request(req)
+        settings = self.merge_environment_settings(
+            prep.url or url, proxies, stream, verify, cert
+        )
+        return self.send(
+            prep,
+            timeout=timeout,
+            allow_redirects=allow_redirects,
+            auto_async=auto_async,
+            **settings,
+        )
+
+    def send(
+        self,
+        request: PreparedRequest,
+        *,
+        stream: bool = False,
+        timeout: float | int | tuple[float | None, float | None] | None = None,
+        verify: bool | str = True,
+        cert: str | tuple[str, str] | None = None,
+        proxies: dict[str, str] | None = None,
+        allow_redirects: bool = True,
+        auto_async: bool | None = None,
+    ) -> Response:
+        if request.url is None or request.method is None:
+            raise ValueError("PreparedRequest must have both method and url")
+
+        # Validate adapter presence (supports custom mounted BaseAdapter subclasses).
+        adapter = self.get_adapter(request.url)
+        if type(adapter) is not HTTPAdapter:
+            resp = adapter.send(
+                request,
+                stream=stream,
+                timeout=timeout,
+                verify=verify,
+                cert=cert,
+                proxies=proxies,
+            )
+            return dispatch_hook("response", request.hooks, resp)
+
+        connect_timeout, read_timeout = _split_timeout(timeout)
+        use_auto_async = self._effective_auto_async(auto_async)
+
+        headers_list = [(k, v) for k, v in request.headers.items()]
+        json_arg = request._native_json_obj if request._has_native_json else None
+
+        body_bytes = request._native_body_bytes
+        if (
+            body_bytes is None
+            and request._native_form_fields is None
+            and not request._has_native_json
+            and request._native_multipart is None
+            and request.body is not None
+        ):
+            body_bytes = (
+                request.body.encode("utf-8")
+                if isinstance(request.body, str)
+                else bytes(request.body)
+            )
+
+        native = self._client.send(
+            method=request.method,
+            url=request.url,
+            headers=headers_list,
+            body_bytes=body_bytes,
+            form_fields=request._native_form_fields,
+            json_obj=json_arg,
+            multipart_fields=request._native_multipart,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            allow_redirects=allow_redirects,
+            max_redirects=self.max_redirects,
+            stream=bool(stream),
+            verify=verify,
+            proxies=proxies if proxies else None,
+            cert=cert,
+            auto_async=use_auto_async,
+        )
+
+        if use_auto_async:
+            return Response(
+                native=native,
+                request=request,
+                session=self,
+                hooks=request.hooks,
+            )
+
+        response = Response(native=native, request=request, session=self)
+        response._sync_metadata()
+        response = dispatch_hook(
+            "response",
+            request.hooks,
+            response,
+            stream=stream,
+            timeout=timeout,
+            verify=verify,
+            cert=cert,
+            proxies=proxies,
+            allow_redirects=allow_redirects,
+        )
+        return response
+
+    def get(self, url: str, **kwargs: Any) -> Response:
+        kwargs.setdefault("allow_redirects", True)
+        return self.request("GET", url, **kwargs)
+
+    def options(self, url: str, **kwargs: Any) -> Response:
+        kwargs.setdefault("allow_redirects", True)
+        return self.request("OPTIONS", url, **kwargs)
+
+    def head(self, url: str, **kwargs: Any) -> Response:
+        kwargs.setdefault("allow_redirects", False)
+        return self.request("HEAD", url, **kwargs)
+
+    def post(
+        self, url: str, data: Any = None, json: Any = None, **kwargs: Any
+    ) -> Response:
+        return self.request("POST", url, data=data, json=json, **kwargs)
+
+    def put(self, url: str, data: Any = None, **kwargs: Any) -> Response:
+        return self.request("PUT", url, data=data, **kwargs)
+
+    def patch(self, url: str, data: Any = None, **kwargs: Any) -> Response:
+        return self.request("PATCH", url, data=data, **kwargs)
+
+    def delete(self, url: str, **kwargs: Any) -> Response:
+        return self.request("DELETE", url, **kwargs)
+
+    # Explicit non-blocking async methods usable with `await` regardless of global auto_async.
+    def arequest(self, method: str, url: str, **kwargs: Any) -> Response:
+        kwargs["auto_async"] = True
+        return self.request(method, url, **kwargs)
+
+    def aget(self, url: str, **kwargs: Any) -> Response:
+        kwargs.setdefault("allow_redirects", True)
+        return self.arequest("GET", url, **kwargs)
+
+    def aoptions(self, url: str, **kwargs: Any) -> Response:
+        kwargs.setdefault("allow_redirects", True)
+        return self.arequest("OPTIONS", url, **kwargs)
+
+    def ahead(self, url: str, **kwargs: Any) -> Response:
+        kwargs.setdefault("allow_redirects", False)
+        return self.arequest("HEAD", url, **kwargs)
+
+    def apost(
+        self, url: str, data: Any = None, json: Any = None, **kwargs: Any
+    ) -> Response:
+        return self.arequest("POST", url, data=data, json=json, **kwargs)
+
+    def aput(self, url: str, data: Any = None, **kwargs: Any) -> Response:
+        return self.arequest("PUT", url, data=data, **kwargs)
+
+    def apatch(self, url: str, data: Any = None, **kwargs: Any) -> Response:
+        return self.arequest("PATCH", url, data=data, **kwargs)
+
+    def adelete(self, url: str, **kwargs: Any) -> Response:
+        return self.arequest("DELETE", url, **kwargs)
+
+    def close(self) -> None:
+        for adapter in self.adapters.values():
+            adapter.close()
+        if self._owns_client:
+            self._client.close()
+
+
+class AsyncSession(Session):
+    """Session whose requests are always non-blocking and directly awaitable."""
+
+    def __init__(self, *, _client: _core.NativeClient | None = None) -> None:
+        super().__init__(auto_async=True, _client=_client)
+
+
+def session() -> Session:
+    return Session()
