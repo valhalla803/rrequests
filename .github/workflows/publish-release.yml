@@ -1,0 +1,56 @@
+name: Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+      run_id:
+        description: "CI workflow run ID containing the built wheel artifacts"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    name: Create Release ${{ inputs.tag }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts from CI run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          gh run download "${{ inputs.run_id }}" --repo "${{ github.repository }}" --dir raw-artifacts
+          find raw-artifacts -type f \( -name "*.whl" -o -name "*.tar.gz" \) -exec cp {} dist/ \;
+          ls -lh dist/
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ inputs.tag }}" dist/* --repo "${{ github.repository }}" --clobber \
+            || gh release create "${{ inputs.tag }}" dist/* \
+              --repo "${{ github.repository }}" \
+              --target main \
+              --title "rrequests ${{ inputs.tag }}" \
+              --generate-notes
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Publish to PyPI (if token is configured)
+        env:
+          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -z "${UV_PUBLISH_TOKEN}" ]; then
+            echo "PYPI_API_TOKEN secret is not set; skipping PyPI upload."
+            exit 0
+          fi
+          shopt -s nullglob
+          uv publish dist/*.tar.gz dist/*.whl
