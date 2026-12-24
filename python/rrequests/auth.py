@@ -1,14 +1,10 @@
 from __future__ import annotations
 
-import base64
-import hashlib
-import os
 import re
 import threading
-import time
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
 
+from . import _core
 from .utils import parse_dict_header
 
 if TYPE_CHECKING:
@@ -16,10 +12,9 @@ if TYPE_CHECKING:
 
 
 def _basic_auth_str(username: str | bytes, password: str | bytes) -> str:
-    u = username.encode("latin-1") if isinstance(username, str) else username
-    p = password.encode("latin-1") if isinstance(password, str) else password
-    token = base64.b64encode(u + b":" + p).decode("ascii")
-    return f"Basic {token}"
+    u = username.decode("latin-1") if isinstance(username, bytes) else str(username)
+    p = password.decode("latin-1") if isinstance(password, bytes) else str(password)
+    return _core.basic_auth_header(u, p)
 
 
 class AuthBase:
@@ -55,7 +50,7 @@ class HTTPProxyAuth(HTTPBasicAuth):
 
 
 class HTTPDigestAuth(AuthBase):
-    """Attaches HTTP Digest Authentication (supports sync, auto_async, and asyncio)."""
+    """Attaches HTTP Digest Authentication powered by Rust hashing (sync, auto_async, asyncio)."""
 
     def __init__(self, username: str, password: str) -> None:
         self.username = username
@@ -72,64 +67,23 @@ class HTTPDigestAuth(AuthBase):
 
     def build_digest_header(self, method: str, url: str) -> str | None:
         chal: dict[str, Any] = self._thread_local.chal
-        realm = chal.get("realm")
         nonce = chal.get("nonce")
-        qop = chal.get("qop")
-        algorithm = (chal.get("algorithm") or "MD5").upper()
-        opaque = chal.get("opaque")
-
-        if realm is None or nonce is None:
+        if nonce is None:
             return None
-
-        if algorithm.startswith("SHA-256"):
-            hash_fn = lambda s: hashlib.sha256(s.encode("utf-8")).hexdigest()
-        elif algorithm.startswith("SHA-512"):
-            hash_fn = lambda s: hashlib.sha512(s.encode("utf-8")).hexdigest()
-        elif algorithm.startswith("SHA"):
-            hash_fn = lambda s: hashlib.sha1(s.encode("utf-8")).hexdigest()
-        else:
-            hash_fn = lambda s: hashlib.md5(s.encode("utf-8")).hexdigest()
-
-        parsed = urlparse(url)
-        path = parsed.path or "/"
-        if parsed.query:
-            path = f"{path}?{parsed.query}"
-
-        a1 = f"{self.username}:{realm}:{self.password}"
-        a2 = f"{method}:{path}"
-        ha1 = hash_fn(a1)
-        ha2 = hash_fn(a2)
-
         if nonce == self._thread_local.last_nonce:
             self._thread_local.nonce_count += 1
         else:
             self._thread_local.nonce_count = 1
         self._thread_local.last_nonce = nonce
 
-        ncvalue = f"{self._thread_local.nonce_count:08x}"
-        cnonce = hashlib.sha1(
-            f"{ncvalue}{nonce}{time.ctime()}{os.urandom(8).hex()}".encode("utf-8")
-        ).hexdigest()[:16]
-
-        if algorithm.endswith("-SESS"):
-            ha1 = hash_fn(f"{ha1}:{nonce}:{cnonce}")
-
-        if not qop:
-            respdig = hash_fn(f"{ha1}:{nonce}:{ha2}")
-        else:
-            respdig = hash_fn(f"{ha1}:{nonce}:{ncvalue}:{cnonce}:auth:{ha2}")
-
-        header = (
-            f'username="{self.username}", realm="{realm}", nonce="{nonce}", '
-            f'uri="{path}", response="{respdig}"'
+        return _core.build_digest_header(
+            self.username,
+            self.password,
+            method,
+            url,
+            chal,
+            self._thread_local.nonce_count,
         )
-        if opaque:
-            header += f', opaque="{opaque}"'
-        if algorithm:
-            header += f', algorithm="{algorithm}"'
-        if qop:
-            header += f', qop="auth", nc={ncvalue}, cnonce="{cnonce}"'
-        return f"Digest {header}"
 
     def _prepare_retry(self, r: Response) -> PreparedRequest | None:
         self._init_state()

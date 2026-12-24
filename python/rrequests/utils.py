@@ -1,23 +1,48 @@
 from __future__ import annotations
 
-import ipaddress
 import netrc
 import os
-import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
-from urllib.parse import quote, unquote, urldefrag, urlparse, urlunparse
+from urllib.parse import urlparse
 
+from . import _core
 from .__version__ import __version__
 from .cookies import RequestsCookieJar, cookiejar_from_dict
 from .exceptions import InvalidHeader
 from .structures import CaseInsensitiveDict
 
 NETRC_FILES = (".netrc", "_netrc")
-UNRESERVED_SET = frozenset(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
-)
-_HEADER_ILLEGAL_RE = re.compile(r"[\r\n]")
+
+# Native Rust implementations exported directly for drop-in compatibility.
+unquote_header_value = _core.unquote_header_value
+parse_list_header = _core.parse_list_header
+parse_dict_header = _core.parse_dict_header
+parse_header_links = _core.parse_header_links
+requote_uri = _core.requote_uri
+unquote_unreserved = _core.unquote_unreserved
+get_auth_from_url = _core.get_auth_from_url
+urldefragauth = _core.urldefragauth
+is_ipv4_address = _core.is_ipv4_address
+is_valid_cidr = _core.is_valid_cidr
+address_in_network = _core.address_in_network
+should_bypass_proxies = _core.should_bypass_proxies
+select_proxy = _core.select_proxy
+
+
+def default_user_agent(name: str = "rrequests") -> str:
+    return f"{name}/{__version__}"
+
+
+def default_headers() -> CaseInsensitiveDict:
+    return CaseInsensitiveDict(
+        {
+            "User-Agent": default_user_agent(),
+            "Accept-Encoding": "gzip, deflate, br",
+            "Accept": "*/*",
+            "Connection": "keep-alive",
+        }
+    )
 
 
 def get_netrc_auth(
@@ -40,8 +65,7 @@ def get_netrc_auth(
     if netrc_path is None:
         return None
 
-    parsed = urlparse(url)
-    host = parsed.hostname
+    host = urlparse(url).hostname
     if not host:
         return None
 
@@ -61,21 +85,6 @@ def get_netrc_auth(
     if username is None or password is None:
         return None
     return (username, password)
-
-
-def default_user_agent(name: str = "rrequests") -> str:
-    return f"{name}/{__version__}"
-
-
-def default_headers() -> CaseInsensitiveDict[str]:
-    return CaseInsensitiveDict(
-        {
-            "User-Agent": default_user_agent(),
-            "Accept-Encoding": "gzip, deflate, br",
-            "Accept": "*/*",
-            "Connection": "keep-alive",
-        }
-    )
 
 
 def dict_from_cookiejar(cj: Any) -> dict[str, str]:
@@ -129,105 +138,11 @@ def get_encoding_from_headers(headers: Mapping[str, str]) -> str | None:
     return None
 
 
-def unquote_header_value(value: str, is_filename: bool = False) -> str:
-    if value and value[0] == value[-1] == '"':
-        value = value[1:-1]
-        if not is_filename or value[:2] != "\\\\":
-            return value.replace("\\\\", "\\").replace('\\"', '"')
-    return value
-
-
-def parse_list_header(value: str) -> list[str]:
-    result: list[str] = []
-    for item in value.split(","):
-        cleaned = item.strip()
-        if not cleaned:
-            continue
-        if cleaned[0] == cleaned[-1] == '"':
-            cleaned = unquote_header_value(cleaned)
-        result.append(cleaned)
-    return result
-
-
-def parse_dict_header(value: str) -> dict[str, str | None]:
-    result: dict[str, str | None] = {}
-    for item in re.findall(r'[^,\s]+="[^"]*"|[^,\s]+', value):
-        if "=" not in item:
-            result[item] = None
-            continue
-        name, val = item.split("=", 1)
-        result[name.strip()] = unquote_header_value(val.strip())
-    return result
-
-
-def parse_header_links(value: str) -> list[dict[str, str]]:
-    links: list[dict[str, str]] = []
-    replace_chars = " '\""
-    value = value.strip(replace_chars)
-    if not value:
-        return links
-
-    for val in re.split(r", *<", value):
-        parts = val.split(";")
-        url = parts[0].strip("<> '\"")
-        link: dict[str, str] = {"url": url}
-        for param in parts[1:]:
-            if "=" not in param:
-                continue
-            key, pval = param.split("=", 1)
-            link[key.strip(replace_chars)] = pval.strip(replace_chars)
-        links.append(link)
-    return links
-
-
-def unquote_unreserved(uri: str) -> str:
-    parts = uri.split("%")
-    for i in range(1, len(parts)):
-        hex_part = parts[i][:2]
-        if len(hex_part) == 2 and all(c in "0123456789abcdefABCDEF" for c in hex_part):
-            ch = chr(int(hex_part, 16))
-            if ch in UNRESERVED_SET:
-                parts[i] = ch + parts[i][2:]
-            else:
-                parts[i] = "%" + parts[i]
-        else:
-            parts[i] = "%" + parts[i]
-    return "".join(parts)
-
-
-def requote_uri(uri: str) -> str:
-    safe_with_percent = "!#$%&'()*+,/:;=?@[]~"
-    safe_without_percent = "!#$&'()*+,/:;=?@[]~"
-    try:
-        return quote(unquote_unreserved(uri), safe=safe_with_percent)
-    except ValueError:
-        return quote(uri, safe=safe_without_percent)
-
-
 def prepend_scheme_if_needed(url: str, new_scheme: str) -> str:
     parsed = urlparse(url)
     if not parsed.scheme:
         return f"{new_scheme}://{url.lstrip('/')}"
     return url
-
-
-def get_auth_from_url(url: str) -> tuple[str, str]:
-    parsed = urlparse(url)
-    try:
-        return (unquote(parsed.username or ""), unquote(parsed.password or ""))
-    except TypeError:
-        return ("", "")
-
-
-def urldefragauth(url: str) -> str:
-    url = urldefrag(url)[0]
-    parsed = urlparse(url)
-    if not parsed.netloc:
-        return url
-    netloc = parsed.netloc.rsplit("@", 1)[-1]
-    return urlunparse(
-        (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, "")
-    )
 
 
 def guess_filename(obj: Any) -> str | None:
@@ -271,7 +186,7 @@ def check_header_validity(header: tuple[str, Any]) -> None:
     if isinstance(value, (str, bytes)):
         s_name = name.decode("latin-1") if isinstance(name, bytes) else name
         s_val = value.decode("latin-1") if isinstance(value, bytes) else value
-        if _HEADER_ILLEGAL_RE.search(s_name) or _HEADER_ILLEGAL_RE.search(s_val):
+        if "\r" in s_name or "\n" in s_name or "\r" in s_val or "\n" in s_val:
             raise InvalidHeader(f"Invalid header value {value!r} for {name!r}")
     else:
         raise InvalidHeader(
@@ -279,57 +194,8 @@ def check_header_validity(header: tuple[str, Any]) -> None:
         )
 
 
-def is_ipv4_address(string_ip: str) -> bool:
-    try:
-        ipaddress.IPv4Address(string_ip)
-        return True
-    except ValueError:
-        return False
-
-
-def is_valid_cidr(string_network: str) -> bool:
-    if "/" not in string_network:
-        return False
-    try:
-        ipaddress.IPv4Network(string_network, strict=False)
-        return True
-    except ValueError:
-        return False
-
-
-def address_in_network(ip: str, net: str) -> bool:
-    try:
-        return ipaddress.IPv4Address(ip) in ipaddress.IPv4Network(net, strict=False)
-    except ValueError:
-        return False
-
-
-def should_bypass_proxies(url: str, no_proxy: str | None = None) -> bool:
-    no_proxy_val = no_proxy if no_proxy is not None else (
-        os.environ.get("no_proxy") or os.environ.get("NO_PROXY") or ""
-    )
-    if not no_proxy_val:
-        return False
-    host = (urlparse(url).hostname or "").lower()
-    if not host:
-        return False
-    for raw_entry in no_proxy_val.split(","):
-        entry = raw_entry.strip().lower()
-        if not entry:
-            continue
-        if entry == "*":
-            return True
-        if is_valid_cidr(entry) and is_ipv4_address(host):
-            if address_in_network(host, entry):
-                return True
-        stripped = entry.lstrip(".")
-        if host == stripped or host.endswith(f".{stripped}"):
-            return True
-    return False
-
-
 def get_environ_proxies(url: str, no_proxy: str | None = None) -> dict[str, str]:
-    if should_bypass_proxies(url, no_proxy=no_proxy):
+    if should_bypass_proxies(url, no_proxy):
         return {}
     proxies: dict[str, str] = {}
     for scheme in ("http", "https", "all"):
@@ -339,19 +205,6 @@ def get_environ_proxies(url: str, no_proxy: str | None = None) -> dict[str, str]
         if val:
             proxies[scheme] = val
     return proxies
-
-
-def select_proxy(url: str, proxies: Mapping[str, str] | None) -> str | None:
-    if not proxies:
-        return None
-    parsed = urlparse(url)
-    scheme = parsed.scheme.lower()
-    host = parsed.hostname or ""
-    keys = [f"{scheme}://{host}", scheme, f"all://{host}", "all"]
-    for key in keys:
-        if key in proxies:
-            return proxies[key]
-    return None
 
 
 def resolve_proxies(
@@ -367,6 +220,6 @@ def resolve_proxies(
         merged.update(session_proxies)
     if request_proxies:
         merged.update(request_proxies)
-    if should_bypass_proxies(url, no_proxy=merged.get("no_proxy")):
+    if merged and should_bypass_proxies(url, merged.get("no_proxy")):
         return {}
     return {k: v for k, v in merged.items() if k.lower() != "no_proxy" and v}

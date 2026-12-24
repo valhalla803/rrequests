@@ -10,7 +10,12 @@ from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 from . import _core
 from .auth import HTTPBasicAuth
-from .cookies import RequestsCookieJar, apply_set_cookie_headers, build_cookie_header, merge_cookies
+from .cookies import (
+    RequestsCookieJar,
+    apply_set_cookie_headers,
+    build_cookie_header,
+    merge_cookies,
+)
 from .exceptions import (
     HTTPError,
     InvalidSchema,
@@ -64,15 +69,11 @@ def _read_file_bytes(fileobj: Any) -> bytes:
         return fileobj.encode("utf-8")
     if hasattr(fileobj, "read"):
         raw = fileobj.read()
-        if isinstance(raw, str):
-            return raw.encode("utf-8")
-        return bytes(raw)
+        return raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
     return str(fileobj).encode("utf-8")
 
 
-def _encode_multipart_fields(
-    files: Any, data: Any = None
-) -> list[tuple[Any, ...]]:
+def _encode_multipart_fields(files: Any, data: Any = None) -> list[tuple[Any, ...]]:
     fields: list[tuple[Any, ...]] = []
     if data:
         if isinstance(data, (str, bytes)):
@@ -129,7 +130,7 @@ class RawStream(io.RawIOBase):
         return self._response.reason
 
     @property
-    def headers(self) -> CaseInsensitiveDict[str]:
+    def headers(self) -> CaseInsensitiveDict:
         return self._response.headers
 
     def readable(self) -> bool:
@@ -258,7 +259,7 @@ class PreparedRequest(RequestHooksMixin):
     def __init__(self) -> None:
         self.method: str | None = None
         self.url: str | None = None
-        self.headers: CaseInsensitiveDict[str] = CaseInsensitiveDict()
+        self.headers: CaseInsensitiveDict = CaseInsensitiveDict()
         self._cookies: RequestsCookieJar | None = None
         self.body: Any = None
         self.hooks = default_hooks()
@@ -266,8 +267,6 @@ class PreparedRequest(RequestHooksMixin):
 
         self._native_body_bytes: bytes | None = None
         self._native_form_fields: list[tuple[str, str]] | None = None
-        self._native_json_obj: Any = None
-        self._has_native_json: bool = False
         self._native_multipart: list[tuple[Any, ...]] | None = None
         self._native_stream_body: Any = None
 
@@ -308,8 +307,6 @@ class PreparedRequest(RequestHooksMixin):
         p._native_form_fields = (
             list(self._native_form_fields) if self._native_form_fields is not None else None
         )
-        p._native_json_obj = self._native_json_obj
-        p._has_native_json = self._has_native_json
         p._native_multipart = (
             list(self._native_multipart) if self._native_multipart is not None else None
         )
@@ -322,9 +319,7 @@ class PreparedRequest(RequestHooksMixin):
             return "/"
         parts = urlsplit(self.url)
         path = parts.path or "/"
-        if parts.query:
-            return f"{path}?{parts.query}"
-        return path
+        return f"{path}?{parts.query}" if parts.query else path
 
     def prepare_method(self, method: str | None) -> None:
         self.method = method.upper() if method is not None else None
@@ -332,16 +327,13 @@ class PreparedRequest(RequestHooksMixin):
     def prepare_url(self, url: str | bytes | None, params: Any) -> None:
         if url is None:
             return
-        url_str = url.decode("utf-8") if isinstance(url, bytes) else str(url)
-        url_str = url_str.strip()
-
+        url_str = (url.decode("utf-8") if isinstance(url, bytes) else str(url)).strip()
         if not url_str:
             raise MissingSchema("Invalid URL '': No scheme supplied.")
         if "://" not in url_str:
             raise MissingSchema(
                 f"Invalid URL '{url_str}': No scheme supplied. Perhaps you meant https://{url_str}?"
             )
-
         parts = urlsplit(url_str)
         scheme = parts.scheme.lower()
         if scheme not in ("http", "https"):
@@ -351,14 +343,12 @@ class PreparedRequest(RequestHooksMixin):
 
         path = parts.path or "/"
         query = parts.query
-
         if params:
             enc_params = _encode_params(params)
             if enc_params:
                 query = f"{query}&{enc_params}" if query else enc_params
 
-        rebuilt = urlunsplit((scheme, parts.netloc, path, query, parts.fragment))
-        self.url = requote_uri(rebuilt)
+        self.url = requote_uri(urlunsplit((scheme, parts.netloc, path, query, parts.fragment)))
 
     def prepare_headers(self, headers: Mapping[str, str] | None) -> None:
         self.headers = CaseInsensitiveDict()
@@ -374,8 +364,6 @@ class PreparedRequest(RequestHooksMixin):
     def prepare_body(self, data: Any, files: Any, json: Any = None) -> None:
         self._native_body_bytes = None
         self._native_form_fields = None
-        self._native_json_obj = None
-        self._has_native_json = False
         self._native_multipart = None
         self._native_stream_body = None
         self.body = None
@@ -407,7 +395,6 @@ class PreparedRequest(RequestHooksMixin):
             self.body = raw
             self._native_body_bytes = raw
         elif hasattr(data, "read"):
-            # Stream file-like objects chunk-by-chunk directly in Rust.
             self.body = data
             self._native_stream_body = data
         elif isinstance(data, (Mapping, list, tuple)):
@@ -426,7 +413,6 @@ class PreparedRequest(RequestHooksMixin):
             if "content-type" not in self.headers:
                 self.headers["Content-Type"] = "application/x-www-form-urlencoded"
         elif hasattr(data, "__iter__"):
-            # Stream generators and custom iterables with chunked transfer encoding.
             self.body = data
             self._native_stream_body = data
         else:
@@ -469,11 +455,34 @@ class PreparedRequest(RequestHooksMixin):
 
 
 class Response:
-    """HTTP response backed by Rust NativeResponse.
+    """Thin, zero-overhead facade over Rust `NativeResponse`.
 
-    Supports synchronous access, transparent auto_async lazy resolution,
-    direct `await response` inside asyncio coroutines, `r.raw`, and pickling.
+    Properties stay lazy so hot-path calls like `s.get(url).json()` allocate
+    zero Python dicts, cookie jars, or timedelta objects.
     """
+
+    __slots__ = (
+        "_native",
+        "_request",
+        "_fast_method",
+        "_fast_url",
+        "_session",
+        "_hooks",
+        "_send_kwargs",
+        "_resolved",
+        "_status_override",
+        "_reason_override",
+        "_url_override",
+        "_headers_cache",
+        "_cookies_cache",
+        "_elapsed_cache",
+        "_history_cache",
+        "_encoding_override",
+        "_encoding_set",
+        "_content_cache",
+        "_content_consumed",
+        "_raw_stream",
+    )
 
     def __init__(
         self,
@@ -482,145 +491,131 @@ class Response:
         session: Session | None = None,
         hooks: dict[str, list[Callable[..., Any]]] | None = None,
         send_kwargs: dict[str, Any] | None = None,
+        *,
+        fast_method: str | None = None,
+        fast_url: str | None = None,
     ) -> None:
         self._native = native
-        self.request = request
+        self._request = request
+        self._fast_method = fast_method
+        self._fast_url = fast_url
         self._session = session
         self._hooks = hooks
-        self._send_kwargs: dict[str, Any] = send_kwargs or {}
-        self._metadata_synced = False
-        self._status_code: int | None = None
-        self._reason: str = ""
-        self._url: str = ""
-        self._headers: CaseInsensitiveDict[str] = CaseInsensitiveDict()
-        self._cookies: RequestsCookieJar = RequestsCookieJar()
-        self._elapsed: datetime.timedelta = datetime.timedelta(0)
-        self._history: list[Response] = []
-        self._encoding: str | None = None
+        self._send_kwargs = send_kwargs
+        self._resolved = native is None
+        self._status_override: int | None = None
+        self._reason_override: str | None = None
+        self._url_override: str | None = None
+        self._headers_cache: CaseInsensitiveDict | None = None
+        self._cookies_cache: RequestsCookieJar | None = None
+        self._elapsed_cache: datetime.timedelta | None = None
+        self._history_cache: list[Response] | None = None
+        self._encoding_override: str | None = None
+        self._encoding_set = False
         self._content_cache: bytes | None = None
-        self._content_consumed: bool = False
+        self._content_consumed = False
         self._raw_stream: RawStream | None = None
 
+    @property
+    def request(self) -> PreparedRequest | None:
+        if self._request is None and self._fast_url is not None:
+            p = PreparedRequest()
+            p.method = self._fast_method or "GET"
+            p.url = self._fast_url
+            self._request = p
+        return self._request
+
+    @request.setter
+    def request(self, value: PreparedRequest | None) -> None:
+        self._request = value
+
+    def _sync_session_cookies(self) -> None:
+        if self._native is None or self._session is None:
+            return
+        if self._native.has_set_cookies():
+            for hop_url, hdrs in self._native.all_set_cookies():
+                apply_set_cookie_headers(self._session.cookies, hdrs, hop_url)
+
+    def _sync_metadata(self, *, run_hooks: bool = True) -> None:
+        if self._resolved or self._native is None:
+            return
+        self._native.resolve()
+        self._sync_session_cookies()
+        self._resolved = True
+        if run_hooks and self._hooks:
+            hooks = self._hooks
+            self._hooks = None
+            dispatch_hook("response", hooks, self, **(self._send_kwargs or {}))
+
     def _snapshot(self) -> Response:
-        """Creates a detached copy of this resolved response (used for auth retry history)."""
         snap = Response()
-        snap._metadata_synced = True
-        snap._status_code = self._status_code
-        snap._reason = self._reason
-        snap._url = self._url
-        snap._headers = self._headers.copy()
-        snap._cookies = self._cookies.copy()
-        snap._elapsed = self._elapsed
-        snap._history = list(self._history)
-        snap._encoding = self._encoding
+        snap._status_override = self.status_code
+        snap._reason_override = self.reason
+        snap._url_override = self.url
+        snap._headers_cache = self.headers.copy()
+        snap._cookies_cache = self.cookies.copy()
+        snap._elapsed_cache = self.elapsed
+        snap._history_cache = list(self.history)
+        snap._encoding_override = self.encoding
+        snap._encoding_set = True
         snap._content_cache = self.content
         snap._content_consumed = True
-        snap.request = self.request
+        snap._request = self.request
         return snap
 
     def _adopt(self, other: Response) -> None:
-        """Replaces this response's state in-place with another resolved response."""
-        self._native = other._native
-        self.request = other.request
-        self._metadata_synced = other._metadata_synced
-        self._status_code = other._status_code
-        self._reason = other._reason
-        self._url = other._url
-        self._headers = other._headers
-        self._cookies = other._cookies
-        self._elapsed = other._elapsed
-        self._history = other._history
-        self._encoding = other._encoding
-        self._content_cache = other._content_cache
-        self._content_consumed = other._content_consumed
+        for slot in self.__slots__:
+            setattr(self, slot, getattr(other, slot))
         self._raw_stream = None
 
     def __getstate__(self) -> dict[str, Any]:
         self._sync_metadata()
         content = self.content if not self._content_consumed else (self._content_cache or b"")
         return {
-            "_status_code": self._status_code,
-            "_reason": self._reason,
-            "_url": self._url,
-            "_headers": self._headers,
-            "_cookies": self._cookies,
-            "_elapsed": self._elapsed,
-            "_history": self._history,
-            "_encoding": self._encoding,
+            "_status_override": self.status_code,
+            "_reason_override": self.reason,
+            "_url_override": self.url,
+            "_headers_cache": self.headers,
+            "_cookies_cache": self.cookies,
+            "_elapsed_cache": self.elapsed,
+            "_history_cache": self.history,
+            "_encoding_override": self.encoding,
+            "_encoding_set": True,
             "_content_cache": content,
             "_content_consumed": True,
-            "request": self.request,
+            "_request": self.request,
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        self._native = None
-        self._session = None
-        self._hooks = None
-        self._send_kwargs = {}
-        self._metadata_synced = True
-        self._raw_stream = None
+        for slot in self.__slots__:
+            setattr(self, slot, None)
+        self._resolved = True
+        self._encoding_set = True
+        self._content_consumed = True
         for key, value in state.items():
             setattr(self, key, value)
 
     @property
     def is_ready(self) -> bool:
-        """True if an in-flight auto_async response has finished receiving headers."""
-        if self._native is None:
-            return True
-        return self._native.is_ready
-
-    def _sync_metadata(self, *, run_hooks: bool = True) -> None:
-        if self._metadata_synced or self._native is None:
-            return
-        self._native.resolve()
-        self._status_code = self._native.status_code
-        self._reason = self._native.reason
-        self._url = self._native.url
-        self._elapsed = datetime.timedelta(seconds=self._native.elapsed_secs)
-
-        hdrs: CaseInsensitiveDict[str] = CaseInsensitiveDict()
-        for name, val in self._native.headers:
-            if name in hdrs:
-                hdrs[name] = f"{hdrs[name]}, {val}"
-            else:
-                hdrs[name] = val
-        self._headers = hdrs
-        self._encoding = self._native.header_encoding
-
-        self._history = []
-        for hop_native in self._native.history:
-            hop = Response(native=hop_native, request=self.request, session=self._session)
-            hop._sync_metadata(run_hooks=False)
-            self._history.append(hop)
-
-        set_cookies = self._native.set_cookies
-        if set_cookies:
-            apply_set_cookie_headers(self._cookies, set_cookies, self._url)
-            if self._session is not None:
-                apply_set_cookie_headers(self._session.cookies, set_cookies, self._url)
-
-        self._metadata_synced = True
-
-        if run_hooks and self._hooks:
-            hooks = self._hooks
-            self._hooks = None
-            dispatch_hook("response", hooks, self, **self._send_kwargs)
+        return True if self._native is None else self._native.is_ready
 
     def __await__(self) -> Generator[Any, None, Response]:
         async def _await_self() -> Response:
-            if self._native is not None and not self._metadata_synced:
+            if self._native is not None and not self._resolved:
                 await self._native.resolve_async()
-                self._sync_metadata(run_hooks=False)
+                self._sync_session_cookies()
+                self._resolved = True
                 if self._hooks:
                     hooks = self._hooks
                     self._hooks = None
+                    kw = self._send_kwargs or {}
                     for hook in hooks.get("response", []):
                         owner = getattr(hook, "__self__", None)
                         async_fn = getattr(owner, "handle_401_async", None)
                         if async_fn is not None and getattr(hook, "__name__", "") == "handle_401":
-                            res = await async_fn(self, **self._send_kwargs)
+                            res = await async_fn(self, **kw)
                         else:
-                            res = hook(self, **self._send_kwargs)
+                            res = hook(self, **kw)
                             if hasattr(res, "__await__"):
                                 res = await res
                         if isinstance(res, Response) and res is not self:
@@ -630,7 +625,7 @@ class Response:
         return _await_self().__await__()
 
     def __repr__(self) -> str:
-        if self._native is not None and not self._metadata_synced and not self._native.is_ready:
+        if self._native is not None and not self._resolved and not self._native.is_ready:
             return "<Response [pending]>"
         return f"<Response [{self.status_code}]>"
 
@@ -655,75 +650,107 @@ class Response:
 
     @property
     def raw(self) -> RawStream:
-        """File-like raw stream interface compatible with shutil.copyfileobj(r.raw, f)."""
         if self._raw_stream is None:
             self._raw_stream = RawStream(self)
         return self._raw_stream
 
     @property
     def status_code(self) -> int:
+        if self._status_override is not None:
+            return self._status_override
         self._sync_metadata()
-        return self._status_code if self._status_code is not None else 0
+        return self._native.status_code if self._native is not None else 0
 
     @status_code.setter
     def status_code(self, value: int) -> None:
-        self._status_code = value
+        self._status_override = value
 
     @property
     def reason(self) -> str:
+        if self._reason_override is not None:
+            return self._reason_override
         self._sync_metadata()
-        return self._reason
+        return self._native.reason if self._native is not None else ""
 
     @reason.setter
     def reason(self, value: str) -> None:
-        self._reason = value
+        self._reason_override = value
 
     @property
     def url(self) -> str:
+        if self._url_override is not None:
+            return self._url_override
         self._sync_metadata()
-        return self._url
+        return self._native.url if self._native is not None else ""
 
     @url.setter
     def url(self, value: str) -> None:
-        self._url = value
+        self._url_override = value
 
     @property
-    def headers(self) -> CaseInsensitiveDict[str]:
-        self._sync_metadata()
-        return self._headers
+    def headers(self) -> CaseInsensitiveDict:
+        if self._headers_cache is None:
+            self._sync_metadata()
+            self._headers_cache = (
+                self._native.headers_dict()
+                if self._native is not None
+                else CaseInsensitiveDict()
+            )
+        return self._headers_cache
 
     @headers.setter
     def headers(self, value: Mapping[str, str]) -> None:
-        self._headers = CaseInsensitiveDict(value)
+        self._headers_cache = CaseInsensitiveDict(value)
 
     @property
     def cookies(self) -> RequestsCookieJar:
-        self._sync_metadata()
-        return self._cookies
+        if self._cookies_cache is None:
+            self._sync_metadata()
+            jar = RequestsCookieJar()
+            if self._native is not None:
+                sc = self._native.set_cookies
+                if sc:
+                    apply_set_cookie_headers(jar, sc, self._native.url)
+            self._cookies_cache = jar
+        return self._cookies_cache
 
     @property
     def elapsed(self) -> datetime.timedelta:
-        self._sync_metadata()
-        return self._elapsed
+        if self._elapsed_cache is None:
+            self._sync_metadata()
+            secs = self._native.elapsed_secs if self._native is not None else 0.0
+            self._elapsed_cache = datetime.timedelta(seconds=secs)
+        return self._elapsed_cache
 
     @property
     def history(self) -> list[Response]:
-        self._sync_metadata()
-        return self._history
+        if self._history_cache is None:
+            self._sync_metadata()
+            if self._native is not None:
+                self._history_cache = [
+                    Response(native=h, request=self._request, session=self._session)
+                    for h in self._native.history
+                ]
+                for hop in self._history_cache:
+                    hop._resolved = True
+            else:
+                self._history_cache = []
+        return self._history_cache
 
     @property
     def encoding(self) -> str | None:
+        if self._encoding_set:
+            return self._encoding_override
         self._sync_metadata()
-        return self._encoding
+        return self._native.header_encoding if self._native is not None else None
 
     @encoding.setter
     def encoding(self, value: str | None) -> None:
-        self._sync_metadata()
-        self._encoding = value
+        self._encoding_override = value
+        self._encoding_set = True
 
     @property
     def apparent_encoding(self) -> str:
-        """Detects character encoding using Mozilla's chardetng algorithm in Rust."""
         self._sync_metadata()
         if self._native is not None:
             return self._native.apparent_encoding
@@ -736,34 +763,38 @@ class Response:
 
     @property
     def ok(self) -> bool:
-        try:
-            self.raise_for_status()
-        except HTTPError:
-            return False
-        return True
+        if self._status_override is not None:
+            return self._status_override < 400
+        self._sync_metadata()
+        return self._native.ok if self._native is not None else True
 
     @property
     def is_redirect(self) -> bool:
-        return "location" in self.headers and self.status_code in REDIRECT_STATI
+        if self._headers_cache is not None or self._status_override is not None:
+            return "location" in self.headers and self.status_code in REDIRECT_STATI
+        self._sync_metadata()
+        return self._native.is_redirect if self._native is not None else False
 
     @property
     def is_permanent_redirect(self) -> bool:
-        return "location" in self.headers and self.status_code in (301, 308)
+        if self._headers_cache is not None or self._status_override is not None:
+            return "location" in self.headers and self.status_code in (301, 308)
+        self._sync_metadata()
+        return self._native.is_permanent_redirect if self._native is not None else False
 
     @property
     def next(self) -> PreparedRequest | None:
         if not self.is_redirect or self.request is None:
             return None
-        loc = self.headers["location"]
         nxt = self.request.copy()
-        nxt.url = urljoin(self.url, loc)
+        nxt.url = urljoin(self.url, self.headers["location"])
         return nxt
 
     @property
     def content(self) -> bytes:
-        self._sync_metadata()
         if self._content_cache is not None:
             return self._content_cache
+        self._sync_metadata()
         if self._native is None:
             return b""
         self._content_cache = self._native.content()
@@ -772,15 +803,19 @@ class Response:
 
     @property
     def text(self) -> str:
-        self._sync_metadata()
         if self._content_cache is not None:
-            enc = self._encoding or "utf-8"
+            enc = self.encoding or "utf-8"
             return self._content_cache.decode(enc, errors="replace")
+        self._sync_metadata()
         if self._native is None:
             return ""
-        return self._native.text(self._encoding)
+        return self._native.text(self._encoding_override if self._encoding_set else None)
 
     def json(self, **kwargs: Any) -> Any:
+        if not kwargs and self._content_cache is None and self._native is not None:
+            if not self._resolved:
+                self._sync_metadata()
+            return self._native.json()
         self._sync_metadata()
         if kwargs:
             try:
@@ -789,12 +824,9 @@ class Response:
                 raise JSONDecodeError(str(e), self.text, 0) from e
         if self._content_cache is not None:
             return _core.json_loads(self._content_cache)
-        if self._native is None:
-            raise JSONDecodeError("Empty response", "", 0)
-        return self._native.json()
+        raise JSONDecodeError("Empty response", "", 0)
 
     async def aread(self) -> bytes:
-        """Asynchronously reads and caches the full response body."""
         await self
         if self._content_cache is not None:
             return self._content_cache
@@ -806,17 +838,15 @@ class Response:
         return data
 
     async def atext(self) -> str:
-        """Asynchronously reads and decodes the response text."""
         await self
         if self._content_cache is not None:
-            enc = self._encoding or "utf-8"
+            enc = self.encoding or "utf-8"
             return self._content_cache.decode(enc, errors="replace")
         if self._native is None:
             return ""
-        return await self._native.atext(self._encoding)
+        return await self._native.atext(self._encoding_override if self._encoding_set else None)
 
     async def ajson(self, **kwargs: Any) -> Any:
-        """Asynchronously reads and parses the JSON response body."""
         await self
         if kwargs:
             txt = await self.atext()
@@ -824,6 +854,8 @@ class Response:
                 return _stdlib_json.loads(txt, **kwargs)
             except ValueError as e:
                 raise JSONDecodeError(str(e), txt, 0) from e
+        if self._content_cache is not None:
+            return _core.json_loads(self._content_cache)
         if self._native is None:
             raise JSONDecodeError("Empty response", "", 0)
         return await self._native.ajson()
@@ -841,8 +873,7 @@ class Response:
             if self._native is None:
                 return
             if self._native.is_buffered():
-                data = self.content
-                yield from iter_slices(data, chunk_size)  # type: ignore[misc]
+                yield from iter_slices(self.content, chunk_size)  # type: ignore[misc]
                 return
             while True:
                 chunk = self._native.next_chunk(size)
@@ -854,7 +885,7 @@ class Response:
         if not decode_unicode:
             return _gen()
 
-        enc = self._encoding or "utf-8"
+        enc = self.encoding or "utf-8"
 
         def _decoded_gen() -> Iterator[str]:
             decoder = codecs.getincrementaldecoder(enc)(errors="replace")
@@ -878,10 +909,7 @@ class Response:
         for chunk in self.iter_content(chunk_size=chunk_size, decode_unicode=decode_unicode):
             if pending is not None:
                 chunk = pending + chunk
-            if delimiter:
-                lines = chunk.split(delimiter)
-            else:
-                lines = chunk.splitlines()
+            lines = chunk.split(delimiter) if delimiter else chunk.splitlines()
             if lines and lines[-1] and chunk and lines[-1][-1] == chunk[-1]:
                 pending = lines.pop()
             else:
@@ -893,10 +921,9 @@ class Response:
     async def aiter_content(
         self, chunk_size: int | None = 8192, decode_unicode: bool = False
     ) -> AsyncIterator[Any]:
-        """Asynchronously streams response body chunks without blocking the event loop."""
         await self
         size = chunk_size if chunk_size and chunk_size > 0 else 8192
-        enc = self._encoding or "utf-8"
+        enc = self.encoding or "utf-8"
         decoder = codecs.getincrementaldecoder(enc)(errors="replace") if decode_unicode else None
 
         if self._content_cache is not None or (
@@ -942,17 +969,13 @@ class Response:
         decode_unicode: bool = False,
         delimiter: bytes | str | None = None,
     ) -> AsyncIterator[Any]:
-        """Asynchronously streams response lines without blocking the event loop."""
         pending: Any = None
         async for chunk in self.aiter_content(
             chunk_size=chunk_size, decode_unicode=decode_unicode
         ):
             if pending is not None:
                 chunk = pending + chunk
-            if delimiter:
-                lines = chunk.split(delimiter)
-            else:
-                lines = chunk.splitlines()
+            lines = chunk.split(delimiter) if delimiter else chunk.splitlines()
             if lines and lines[-1] and chunk and lines[-1][-1] == chunk[-1]:
                 pending = lines.pop()
             else:
@@ -975,14 +998,10 @@ class Response:
 
     def raise_for_status(self) -> None:
         code = self.status_code
-        http_error_msg = ""
         if 400 <= code < 500:
-            http_error_msg = f"{code} Client Error: {self.reason} for url: {self.url}"
-        elif 500 <= code < 600:
-            http_error_msg = f"{code} Server Error: {self.reason} for url: {self.url}"
-
-        if http_error_msg:
-            raise HTTPError(http_error_msg, response=self)
+            raise HTTPError(f"{code} Client Error: {self.reason} for url: {self.url}", response=self)
+        if 500 <= code < 600:
+            raise HTTPError(f"{code} Server Error: {self.reason} for url: {self.url}", response=self)
 
     def close(self) -> None:
         if self._native is not None:

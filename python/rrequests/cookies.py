@@ -249,87 +249,54 @@ def merge_cookies(
 def apply_set_cookie_headers(
     jar: RequestsCookieJar, set_cookie_headers: list[str], request_url: str
 ) -> None:
-    """Parses Set-Cookie response headers into a RequestsCookieJar."""
-    parsed_url = urlparse(request_url)
-    default_host = parsed_url.hostname or ""
-    default_path = parsed_url.path or "/"
-    if not default_path.startswith("/"):
-        default_path = "/"
-    elif default_path != "/" and "/" in default_path[1:]:
-        default_path = default_path.rsplit("/", 1)[0] or "/"
+    """Parses Set-Cookie response headers in Rust into a RequestsCookieJar."""
+    from . import _core
 
-    for header in set_cookie_headers:
-        sc: SimpleCookie[str] = SimpleCookie()
-        try:
-            sc.load(header)
-        except Exception:
+    for (
+        name,
+        value,
+        domain,
+        path,
+        secure,
+        http_only,
+        expires,
+        deleted,
+    ) in _core.parse_set_cookies(set_cookie_headers, request_url):
+        if deleted:
+            remove_cookie_by_name(jar, name, domain=domain, path=path)
             continue
-        for name, morsel in sc.items():
-            domain = morsel["domain"] or default_host
-            path = morsel["path"] or default_path
-            secure = bool(morsel["secure"])
-            expires: int | None = None
-            max_age = morsel["max-age"]
-            if max_age:
-                try:
-                    age = int(max_age)
-                    if age <= 0:
-                        remove_cookie_by_name(jar, name, domain=domain, path=path)
-                        continue
-                    expires = int(time.time()) + age
-                except ValueError:
-                    pass
-            elif morsel["expires"]:
-                from email.utils import parsedate_to_datetime
-
-                try:
-                    dt = parsedate_to_datetime(morsel["expires"])
-                    ts = int(dt.timestamp())
-                    if ts <= int(time.time()):
-                        remove_cookie_by_name(jar, name, domain=domain, path=path)
-                        continue
-                    expires = ts
-                except Exception:
-                    pass
-            jar.set_cookie(
-                create_cookie(
-                    name=name,
-                    value=morsel.value,
-                    domain=domain,
-                    path=path,
-                    secure=secure,
-                    expires=expires,
-                    discard=expires is None,
-                    rest={"HttpOnly": True} if morsel["httponly"] else {},
-                )
+        jar.set_cookie(
+            create_cookie(
+                name=name,
+                value=value,
+                domain=domain,
+                path=path,
+                secure=secure,
+                expires=expires,
+                discard=expires is None,
+                rest={"HttpOnly": True} if http_only else {},
             )
+        )
 
 
 def build_cookie_header(jar: cookielib.CookieJar, request_url: str) -> str | None:
-    """Builds the Cookie HTTP header for cookies matching the target URL."""
-    parsed = urlparse(request_url)
-    host = (parsed.hostname or "").lower()
-    path = parsed.path or "/"
-    is_https = parsed.scheme.lower() == "https"
-    now = time.time()
+    """Builds the Cookie HTTP header for cookies matching the target URL in Rust."""
+    if not jar:
+        return None
+    from . import _core
 
-    pairs: list[str] = []
-    for cookie in jar:
-        if cookie.expires is not None and cookie.expires < now:
-            continue
-        if cookie.secure and not is_https:
-            continue
-        if cookie.domain:
-            c_domain = cookie.domain.lower()
-            if c_domain.startswith("."):
-                bare = c_domain[1:]
-                if host != bare and not host.endswith(c_domain):
-                    continue
-            elif host != c_domain:
-                continue
-        if cookie.path and not path.startswith(cookie.path):
-            continue
-        if cookie.value is not None:
-            pairs.append(f"{cookie.name}={cookie.value}")
-
-    return "; ".join(pairs) if pairs else None
+    items = [
+        (
+            c.name,
+            c.value,
+            c.domain or "",
+            c.path or "/",
+            bool(c.secure),
+            int(c.expires) if c.expires is not None else None,
+        )
+        for c in jar
+        if c.value is not None
+    ]
+    if not items:
+        return None
+    return _core.build_cookie_header_native(items, request_url)

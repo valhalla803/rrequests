@@ -8,7 +8,13 @@ from urllib.parse import urlparse
 
 from . import _core
 from .adapters import BaseAdapter, HTTPAdapter
-from .cookies import RequestsCookieJar, cookiejar_from_dict, merge_cookies
+from .auth import HTTPBasicAuth
+from .cookies import (
+    RequestsCookieJar,
+    build_cookie_header,
+    cookiejar_from_dict,
+    merge_cookies,
+)
 from .exceptions import InvalidSchema, TooManyRedirects
 from .hooks import default_hooks, dispatch_hook
 from .models import PreparedRequest, Request, Response
@@ -20,6 +26,13 @@ from .utils import (
     select_proxy,
     to_key_val_list,
 )
+
+_PROXY_ENV_KEYS = ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+
+
+def _has_proxy_env() -> bool:
+    env = os.environ
+    return any(k in env for k in _PROXY_ENV_KEYS)
 
 
 def merge_setting(
@@ -81,10 +94,9 @@ def _split_timeout(
 def _normalize_target_proxies(
     url: str, proxies: Mapping[str, str] | None
 ) -> dict[str, str] | None:
-    """Resolves per-host and scheme-level proxy rules for a target URL."""
     if not proxies:
         return None
-    selected = select_proxy(url, proxies)
+    selected = select_proxy(url, dict(proxies) if not isinstance(proxies, dict) else proxies)
     scheme = urlparse(url).scheme.lower()
     out: dict[str, str] = {}
     for k, v in proxies.items():
@@ -94,6 +106,24 @@ def _normalize_target_proxies(
     if selected and scheme in ("http", "https"):
         out[scheme] = selected
     return out or None
+
+
+def _extract_basic_auth_pair(auth: Any) -> tuple[str, str] | None:
+    if auth is None:
+        return None
+    if isinstance(auth, tuple) and len(auth) == 2:
+        u, p = auth
+        return (
+            u.decode("latin-1") if isinstance(u, bytes) else str(u),
+            p.decode("latin-1") if isinstance(p, bytes) else str(p),
+        )
+    if type(auth) is HTTPBasicAuth:
+        u, p = auth.username, auth.password
+        return (
+            u.decode("latin-1") if isinstance(u, bytes) else str(u),
+            p.decode("latin-1") if isinstance(p, bytes) else str(p),
+        )
+    return None
 
 
 _shared_native_client: _core.NativeClient | None = None
@@ -109,7 +139,8 @@ def _get_shared_client() -> _core.NativeClient:
 class Session:
     """Persistent HTTP session backed by a pooled Rust HTTP/2 client.
 
-    Supports both `with Session() as s:` and `async with Session() as s:`.
+    Dispatches standard requests directly through Rust's single-call fast path
+    without allocating intermediate Python Request/PreparedRequest objects.
     """
 
     __attrs__ = [
@@ -133,7 +164,7 @@ class Session:
         auto_async: bool | None = None,
         _client: _core.NativeClient | None = None,
     ) -> None:
-        self.headers: CaseInsensitiveDict[str] = default_headers()
+        self.headers: CaseInsensitiveDict = default_headers()
         self.auth: Any = None
         self.proxies: dict[str, str] = {}
         self.hooks: dict[str, Any] = default_hooks()
@@ -315,7 +346,7 @@ class Session:
                     allow_redirects=False,
                     auto_async=False,
                 )
-                current._history = list(hist)
+                current._history_cache = list(hist)
                 yield current
 
     def request(
@@ -339,6 +370,90 @@ class Session:
         *,
         auto_async: bool | None = None,
     ) -> Response:
+        # Fast path: bypass Python Request/PreparedRequest allocation and build in Rust.
+        effective_auth = auth if auth is not None else self.auth
+        auth_pair = _extract_basic_auth_pair(effective_auth)
+        has_custom_auth = effective_auth is not None and auth_pair is None
+        has_hooks = bool(hooks) or bool(self.hooks.get("response"))
+
+        if files is None and not has_custom_auth and not has_hooks:
+            adapter = self.get_adapter(url) if "://" in url else None
+            if adapter is None or type(adapter) is HTTPAdapter:
+                if self.trust_env and auth_pair is None:
+                    netrc_creds = get_netrc_auth(url)
+                    if netrc_creds is not None:
+                        auth_pair = netrc_creds
+
+                eff_verify = self.verify if verify is None else verify
+                if self.trust_env and eff_verify is True:
+                    env_ca = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get(
+                        "CURL_CA_BUNDLE"
+                    )
+                    if env_ca:
+                        eff_verify = env_ca
+
+                target_proxies: dict[str, str] | None = None
+                if proxies or self.proxies or (self.trust_env and _has_proxy_env()):
+                    merged_p = resolve_proxies(
+                        proxies, self.proxies, url, trust_env=self.trust_env
+                    )
+                    target_proxies = _normalize_target_proxies(url, merged_p)
+
+                cookie_hdr: str | None = None
+                if cookies or len(self.cookies) > 0:
+                    jar = (
+                        merge_cookies(merge_cookies(RequestsCookieJar(), self.cookies), cookies)
+                        if cookies
+                        else self.cookies
+                    )
+                    cookie_hdr = build_cookie_header(jar, url)
+
+                connect_timeout, read_timeout = _split_timeout(timeout)
+                use_auto_async = self._effective_auto_async(auto_async)
+                retry_policy = adapter.to_retry_dict() if isinstance(adapter, HTTPAdapter) else None
+
+                session_hdrs = (
+                    self.headers
+                    if isinstance(self.headers, CaseInsensitiveDict)
+                    else CaseInsensitiveDict(self.headers)
+                )
+
+                native = self._client.request_fast(
+                    method=method,
+                    url=url,
+                    session_headers=session_hdrs,
+                    request_headers=headers,
+                    session_params=self.params or None,
+                    request_params=params,
+                    data=data,
+                    json_obj=json,
+                    multipart_fields=None,
+                    auth_pair=auth_pair,
+                    cookie_header=cookie_hdr,
+                    connect_timeout=connect_timeout,
+                    read_timeout=read_timeout,
+                    allow_redirects=allow_redirects,
+                    max_redirects=self.max_redirects,
+                    stream=bool(self.stream if stream is None else stream),
+                    verify=eff_verify,
+                    proxies=target_proxies,
+                    cert=self.cert if cert is None else cert,
+                    retry_policy=retry_policy,
+                    auto_async=use_auto_async,
+                )
+
+                resp = Response(
+                    native=native,
+                    session=self,
+                    fast_method=method.upper(),
+                    fast_url=url,
+                )
+                if not use_auto_async:
+                    resp._resolved = True
+                    if native.has_set_cookies():
+                        resp._sync_session_cookies()
+                return resp
+
         req = Request(
             method=method.upper(),
             url=url,
@@ -396,7 +511,6 @@ class Session:
         retry_policy = adapter.to_retry_dict()
 
         headers_list = [(k, v) for k, v in request.headers.items()]
-        json_arg = request._native_json_obj if request._has_native_json else None
         stream_body = request._native_stream_body
 
         body_bytes = request._native_body_bytes
@@ -404,7 +518,6 @@ class Session:
             body_bytes is None
             and stream_body is None
             and request._native_form_fields is None
-            and not request._has_native_json
             and request._native_multipart is None
             and request.body is not None
         ):
@@ -420,7 +533,7 @@ class Session:
             headers=headers_list,
             body_bytes=body_bytes,
             form_fields=request._native_form_fields,
-            json_obj=json_arg,
+            json_obj=None,
             multipart_fields=request._native_multipart,
             stream_body=stream_body,
             connect_timeout=connect_timeout,
