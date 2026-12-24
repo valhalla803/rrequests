@@ -214,15 +214,24 @@ jobs:
         env:
           ANDROID_API_LEVEL: 24
           PYO3_CROSS_PYTHON_VERSION: "3.10"
-          RUSTFLAGS: '-L /tmp/android_py -C link-arg=-Wl,--allow-shlib-undefined -C link-arg=-Wl,--no-as-needed -C link-arg=-lpython3 -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-Wl,-rpath,/data/data/com.termux/files/usr/lib'
+          RUSTFLAGS: '-C link-arg=-Wl,--allow-shlib-undefined -C link-arg=-Wl,--unresolved-symbols=ignore-in-object-files -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-Wl,-rpath,/data/data/com.termux/files/usr/lib'
         run: |
           NDK_BIN="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          mkdir -p /tmp/android_py
-          "${NDK_BIN}/${{ matrix.platform.clang }}" -shared -Wl,-soname,libpython3.so -o /tmp/android_py/libpython3.so -x c /dev/null
           export ${{ matrix.platform.linker_env }}="${NDK_BIN}/${{ matrix.platform.clang }}"
           export ${{ matrix.platform.cc_env }}="${NDK_BIN}/${{ matrix.platform.clang }}"
           export ${{ matrix.platform.ar_env }}="${NDK_BIN}/llvm-ar"
           maturin build --release --target ${{ matrix.platform.target }} --out dist --compatibility off
+          python3 -c "
+          import glob, zipfile, subprocess, tempfile, os
+          whl = glob.glob('dist/*.whl')[0]
+          with tempfile.TemporaryDirectory() as d:
+              with zipfile.ZipFile(whl) as z:
+                  so = [n for n in z.namelist() if n.endswith('.so')][0]
+                  extracted = z.extract(so, d)
+              out = subprocess.check_output(['${NDK_BIN}/llvm-readelf', '-d', extracted], text=True)
+              print(out)
+              assert 'libpython' not in out, f'Unexpected libpython DT_NEEDED in {whl}!'
+          "
       - name: Upload Android wheel
         uses: actions/upload-artifact@v4
         with:
