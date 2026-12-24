@@ -11,7 +11,6 @@ name = "_core"
 crate-type = ["cdylib"]
 
 [dependencies]
-base64 = "0.22"
 bytes = "1"
 encoding_rs = "0.8"
 futures-util = "0.3"
