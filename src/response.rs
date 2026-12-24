@@ -313,6 +313,23 @@ impl NativeResponse {
         Ok(self.resolve_data(py)?.header_encoding())
     }
 
+    #[getter]
+    pub fn apparent_encoding(&self, py: Python<'_>) -> PyResult<String> {
+        let data = self.resolve_data(py)?;
+        let detected = py
+            .detach(move || {
+                runtime().block_on(async move {
+                    let bytes = data.read_all_bytes().await?;
+                    let mut detector = chardetng::EncodingDetector::new();
+                    detector.feed(&bytes, true);
+                    let enc = detector.guess(None, true);
+                    Ok::<String, CoreError>(enc.name().to_owned())
+                })
+            })
+            .map_err(|e| e.into_py_err(py))?;
+        Ok(detected)
+    }
+
     pub fn is_buffered(&self, py: Python<'_>) -> PyResult<bool> {
         let data = self.resolve_data(py)?;
         let buffered = py.detach(move || {

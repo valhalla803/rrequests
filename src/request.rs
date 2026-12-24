@@ -1,6 +1,8 @@
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http::Method;
+use pyo3::prelude::*;
 use url::Url;
 
 use crate::errors::CoreError;
@@ -49,15 +51,54 @@ pub enum MultipartValue {
 }
 
 #[derive(Debug, Clone)]
+pub struct RetryPolicy {
+    pub total: usize,
+    pub connect: Option<usize>,
+    pub read: Option<usize>,
+    pub status: Option<usize>,
+    pub status_forcelist: Vec<u16>,
+    pub allowed_methods: Option<Vec<String>>,
+    pub backoff_factor: f64,
+    pub backoff_max: f64,
+    pub respect_retry_after_header: bool,
+    pub raise_on_status: bool,
+}
+
+impl RetryPolicy {
+    pub fn method_allowed(&self, method: &Method) -> bool {
+        match &self.allowed_methods {
+            None => true,
+            Some(list) => list.iter().any(|m| m.eq_ignore_ascii_case(method.as_str())),
+        }
+    }
+
+    pub fn backoff_delay(&self, attempt: usize) -> Duration {
+        if self.backoff_factor <= 0.0 || attempt == 0 {
+            return Duration::ZERO;
+        }
+        // Standard urllib3 formula: backoff_factor * (2 ** (attempt - 1))
+        let exp = (attempt.saturating_sub(1)).min(20) as u32;
+        let secs = (self.backoff_factor * (1u64 << exp) as f64).min(self.backoff_max);
+        Duration::from_secs_f64(secs.max(0.0))
+    }
+}
+
 pub enum RequestBody {
     Empty,
     Raw(Vec<u8>),
     Form(Vec<(String, String)>),
     Json(Vec<u8>),
     Multipart(Vec<MultipartField>),
+    /// Streaming Python iterator or file-like object, consumed once on demand.
+    Stream(Arc<Mutex<Option<Py<PyAny>>>>),
 }
 
-#[derive(Debug, Clone)]
+impl RequestBody {
+    pub fn is_stream(&self) -> bool {
+        matches!(self, Self::Stream(_))
+    }
+}
+
 pub struct RequestSpec {
     pub method: Method,
     pub url: Url,
@@ -67,6 +108,7 @@ pub struct RequestSpec {
     pub allow_redirects: bool,
     pub max_redirects: usize,
     pub stream: bool,
+    pub retry: Option<RetryPolicy>,
 }
 
 pub fn parse_and_validate_url(raw: &str) -> Result<Url, CoreError> {

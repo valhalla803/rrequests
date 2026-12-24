@@ -1,25 +1,29 @@
 use std::collections::HashMap;
 use std::fs;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
+use http::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, LOCATION, RETRY_AFTER, SET_COOKIE,
+};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use reqwest::multipart::{Form as MultipartForm, Part as MultipartPart};
-use reqwest::{Certificate, Client, Identity, Proxy, redirect::Policy as RedirectPolicy};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use reqwest::{Body, Certificate, Client, Identity, Proxy, redirect::Policy as RedirectPolicy};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 
 use crate::errors::CoreError;
 use crate::json::py_to_json_bytes;
 use crate::request::{
-    ClientCert, MultipartField, MultipartValue, ProxyConfig, RequestBody, RequestSpec, VerifyMode,
-    parse_and_validate_url, parse_method,
+    ClientCert, MultipartField, MultipartValue, ProxyConfig, RequestBody, RequestSpec, RetryPolicy,
+    VerifyMode, parse_and_validate_url, parse_method,
 };
 use crate::response::{BodyState, NativeResponse, ResponseData, ResponseSlot};
 use crate::runtime::{concurrency_semaphore, runtime};
+
+const UPLOAD_CHUNK_SIZE: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ClientKey {
@@ -61,6 +65,7 @@ impl NativeClient {
         form_fields = None,
         json_obj = None,
         multipart_fields = None,
+        stream_body = None,
         connect_timeout = None,
         read_timeout = None,
         allow_redirects = true,
@@ -69,6 +74,7 @@ impl NativeClient {
         verify = None,
         proxies = None,
         cert = None,
+        retry_policy = None,
         auto_async = false,
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -82,6 +88,7 @@ impl NativeClient {
         form_fields: Option<Vec<(String, String)>>,
         json_obj: Option<&Bound<'_, PyAny>>,
         multipart_fields: Option<&Bound<'_, PyList>>,
+        stream_body: Option<&Bound<'_, PyAny>>,
         connect_timeout: Option<f64>,
         read_timeout: Option<f64>,
         allow_redirects: bool,
@@ -90,6 +97,7 @@ impl NativeClient {
         verify: Option<&Bound<'_, PyAny>>,
         proxies: Option<&Bound<'_, PyDict>>,
         cert: Option<&Bound<'_, PyAny>>,
+        retry_policy: Option<&Bound<'_, PyDict>>,
         auto_async: bool,
     ) -> PyResult<NativeResponse> {
         let parsed_method = parse_method(method).map_err(|e| e.into_py_err(py))?;
@@ -101,6 +109,8 @@ impl NativeClient {
             RequestBody::Json(py_to_json_bytes(j)?)
         } else if let Some(form) = form_fields {
             RequestBody::Form(form)
+        } else if let Some(sb) = stream_body {
+            RequestBody::Stream(Arc::new(Mutex::new(Some(sb.clone().unbind()))))
         } else if let Some(raw) = body_bytes {
             RequestBody::Raw(raw)
         } else {
@@ -110,14 +120,15 @@ impl NativeClient {
         let verify_mode = extract_verify(verify)?;
         let proxy_cfg = extract_proxies(proxies)?;
         let client_cert = extract_cert(cert)?;
+        let retry = extract_retry_policy(retry_policy)?;
 
         let connect_dur = connect_timeout.map(Duration::from_secs_f64);
         let read_dur = read_timeout.map(Duration::from_secs_f64);
 
         let key = ClientKey {
-            verify: verify_mode.clone(),
-            proxies: proxy_cfg.clone(),
-            cert: client_cert.clone(),
+            verify: verify_mode,
+            proxies: proxy_cfg,
+            cert: client_cert,
             connect_timeout_ms: connect_dur.map(|d| d.as_millis() as u64),
         };
 
@@ -134,6 +145,7 @@ impl NativeClient {
             allow_redirects,
             max_redirects,
             stream,
+            retry,
         };
 
         if auto_async {
@@ -254,6 +266,119 @@ fn build_client(key: &ClientKey) -> Result<Client, CoreError> {
     builder.build().map_err(CoreError::from_reqwest)
 }
 
+async fn send_with_retries(
+    client: &Client,
+    spec: &RequestSpec,
+    hop_cookies: &[(String, String)],
+) -> Result<(reqwest::Response, f64), CoreError> {
+    let policy = spec.retry.as_ref();
+    let mut attempts: usize = 0;
+    let mut connect_attempts: usize = 0;
+    let mut read_attempts: usize = 0;
+    let mut status_attempts: usize = 0;
+
+    loop {
+        let started = Instant::now();
+        let req_builder = build_reqwest_request(client, spec, hop_cookies)?;
+        let send_fut = req_builder.send();
+
+        let send_result: Result<reqwest::Response, CoreError> = match spec.read_timeout {
+            Some(dur) => match tokio::time::timeout(dur, send_fut).await {
+                Ok(inner) => inner.map_err(CoreError::from_reqwest),
+                Err(_) => Err(CoreError::ReadTimeout("Request timed out".to_owned())),
+            },
+            None => send_fut.await.map_err(CoreError::from_reqwest),
+        };
+
+        let Some(p) = policy else {
+            let resp = send_result?;
+            return Ok((resp, started.elapsed().as_secs_f64()));
+        };
+
+        match send_result {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let should_retry_status =
+                    p.status_forcelist.contains(&code) && p.method_allowed(&spec.method);
+
+                if !should_retry_status {
+                    return Ok((resp, started.elapsed().as_secs_f64()));
+                }
+
+                let status_cap = p.status.unwrap_or(p.total);
+                if attempts >= p.total || status_attempts >= status_cap || spec.body.is_stream() {
+                    if p.raise_on_status {
+                        return Err(CoreError::Retry(format!(
+                            "Max retries exceeded with url: {} (too many {} error responses)",
+                            spec.url, code
+                        )));
+                    }
+                    return Ok((resp, started.elapsed().as_secs_f64()));
+                }
+
+                let delay = retry_after_delay(&resp, p).unwrap_or_else(|| p.backoff_delay(attempts + 1));
+                drop(resp);
+                attempts += 1;
+                status_attempts += 1;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            Err(err) => {
+                if spec.body.is_stream() || !p.method_allowed(&spec.method) {
+                    return Err(err);
+                }
+
+                let is_connect_err = matches!(
+                    err,
+                    CoreError::Connection(_) | CoreError::ConnectTimeout(_) | CoreError::Proxy(_)
+                );
+                let is_read_err = matches!(err, CoreError::ReadTimeout(_) | CoreError::Timeout(_));
+
+                let allowed = if is_connect_err {
+                    let cap = p.connect.unwrap_or(p.total);
+                    connect_attempts < cap
+                } else if is_read_err {
+                    let cap = p.read.unwrap_or(p.total);
+                    read_attempts < cap
+                } else {
+                    false
+                };
+
+                if !allowed || attempts >= p.total {
+                    return Err(err);
+                }
+
+                if is_connect_err {
+                    connect_attempts += 1;
+                } else {
+                    read_attempts += 1;
+                }
+                attempts += 1;
+
+                let delay = p.backoff_delay(attempts);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+}
+
+fn retry_after_delay(resp: &reqwest::Response, policy: &RetryPolicy) -> Option<Duration> {
+    if !policy.respect_retry_after_header {
+        return None;
+    }
+    let val = resp.headers().get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = val.parse::<f64>()
+        && secs.is_finite()
+        && secs >= 0.0
+    {
+        return Some(Duration::from_secs_f64(secs.min(policy.backoff_max)));
+    }
+    None
+}
+
 async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<ResponseData>, CoreError> {
     let sem = concurrency_semaphore();
     let _permit = sem
@@ -265,17 +390,7 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
     let mut hop_cookies: Vec<(String, String)> = Vec::new();
 
     for hop in 0..=spec.max_redirects {
-        let started = Instant::now();
-        let req_builder = build_reqwest_request(&client, &spec, &hop_cookies)?;
-
-        let send_fut = req_builder.send();
-        let resp = match spec.read_timeout {
-            Some(dur) => tokio::time::timeout(dur, send_fut)
-                .await
-                .map_err(|_| CoreError::ReadTimeout("Request timed out".to_owned()))?
-                .map_err(CoreError::from_reqwest)?,
-            None => send_fut.await.map_err(CoreError::from_reqwest)?,
-        };
+        let (resp, elapsed_secs) = send_with_retries(&client, &spec, &hop_cookies).await?;
 
         let status = resp.status();
         let status_code = status.as_u16();
@@ -326,7 +441,7 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
                 url: final_url,
                 headers,
                 set_cookies,
-                elapsed_secs: started.elapsed().as_secs_f64(),
+                elapsed_secs,
                 history: history.clone(),
                 body: AsyncMutex::new(BodyState::Buffered(body_bytes)),
             });
@@ -353,6 +468,10 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
                 spec.method = Method::GET;
                 spec.body = RequestBody::Empty;
                 strip_body_headers(&mut spec.headers);
+            } else if spec.body.is_stream() {
+                return Err(CoreError::UnrewindableBody(
+                    "Unable to rewind streaming request body for redirect".to_owned(),
+                ));
             }
 
             spec.url = next_url;
@@ -382,7 +501,7 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
             url: final_url,
             headers,
             set_cookies,
-            elapsed_secs: started.elapsed().as_secs_f64(),
+            elapsed_secs,
             history,
             body: AsyncMutex::new(body_state),
         }));
@@ -450,8 +569,19 @@ fn build_reqwest_request(
             }
             req = req.body(bytes.clone());
         }
+        RequestBody::Stream(slot) => {
+            let py_obj = slot
+                .lock()
+                .expect("stream body lock poisoned")
+                .take()
+                .ok_or_else(|| {
+                    CoreError::UnrewindableBody(
+                        "Streaming request body was already consumed".to_owned(),
+                    )
+                })?;
+            req = req.body(py_stream_to_body(py_obj));
+        }
         RequestBody::Multipart(fields) => {
-            // Let reqwest generate the multipart boundary header.
             header_map.remove(CONTENT_TYPE);
             let mut form = MultipartForm::new();
             for field in fields {
@@ -480,10 +610,14 @@ fn build_reqwest_request(
                             let mut part_headers = HeaderMap::new();
                             for (hk, hv) in headers {
                                 let name = HeaderName::from_bytes(hk.as_bytes()).map_err(|e| {
-                                    CoreError::InvalidHeader(format!("Invalid part header '{hk}': {e}"))
+                                    CoreError::InvalidHeader(format!(
+                                        "Invalid part header '{hk}': {e}"
+                                    ))
                                 })?;
                                 let val = HeaderValue::from_str(hv).map_err(|e| {
-                                    CoreError::InvalidHeader(format!("Invalid part header value: {e}"))
+                                    CoreError::InvalidHeader(format!(
+                                        "Invalid part header value: {e}"
+                                    ))
                                 })?;
                                 part_headers.append(name, val);
                             }
@@ -498,6 +632,93 @@ fn build_reqwest_request(
     }
 
     Ok(req.headers(header_map))
+}
+
+/// Streams chunks from a Python file-like object or iterator into a backpressured reqwest Body.
+fn py_stream_to_body(source: Py<PyAny>) -> Body {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+
+    tokio::task::spawn_blocking(move || {
+        let is_file_like = Python::attach(|py| source.bind(py).hasattr("read").unwrap_or(false));
+
+        let iter_handle: Result<Py<PyAny>, std::io::Error> = if is_file_like {
+            Ok(source)
+        } else {
+            Python::attach(|py| {
+                source
+                    .bind(py)
+                    .try_iter()
+                    .map(|it| it.into_any().unbind())
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+            })
+        };
+
+        let handle = match iter_handle {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = tx.blocking_send(Err(e));
+                return;
+            }
+        };
+
+        loop {
+            let next_chunk: Result<Option<Bytes>, std::io::Error> = Python::attach(|py| {
+                let obj = handle.bind(py);
+                let item = if is_file_like {
+                    match obj.call_method1("read", (UPLOAD_CHUNK_SIZE,)) {
+                        Ok(val) => Some(val),
+                        Err(e) => return Err(std::io::Error::other(e.to_string())),
+                    }
+                } else {
+                    match obj.call_method0("__next__") {
+                        Ok(val) => Some(val),
+                        Err(e) if e.is_instance_of::<pyo3::exceptions::PyStopIteration>(py) => None,
+                        Err(e) => return Err(std::io::Error::other(e.to_string())),
+                    }
+                };
+
+                let Some(val) = item else {
+                    return Ok(None);
+                };
+
+                let bytes = if let Ok(b) = val.cast::<PyBytes>() {
+                    b.as_bytes().to_vec()
+                } else if let Ok(s) = val.cast::<PyString>() {
+                    s.to_str()
+                        .map_err(|e| std::io::Error::other(e.to_string()))?
+                        .as_bytes()
+                        .to_vec()
+                } else {
+                    val.extract::<Vec<u8>>()
+                        .map_err(|e| std::io::Error::other(e.to_string()))?
+                };
+
+                if bytes.is_empty() && is_file_like {
+                    return Ok(None);
+                }
+                Ok(Some(Bytes::from(bytes)))
+            });
+
+            match next_chunk {
+                Ok(Some(b)) if b.is_empty() => continue,
+                Ok(Some(b)) => {
+                    if tx.blocking_send(Ok(b)).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Body::wrap_stream(stream)
 }
 
 fn strip_body_headers(headers: &mut Vec<(String, String)>) {
@@ -575,6 +796,60 @@ fn extract_cert(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<ClientCert>> 
         return Ok(Some(ClientCert::CertAndKey(cert_p, key_p)));
     }
     Ok(None)
+}
+
+fn extract_retry_policy(dict: Option<&Bound<'_, PyDict>>) -> PyResult<Option<RetryPolicy>> {
+    let Some(d) = dict else {
+        return Ok(None);
+    };
+
+    let total: usize = d
+        .get_item("total")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(0);
+    if total == 0 {
+        return Ok(None);
+    }
+
+    let connect: Option<usize> = d.get_item("connect")?.and_then(|v| v.extract().ok());
+    let read: Option<usize> = d.get_item("read")?.and_then(|v| v.extract().ok());
+    let status: Option<usize> = d.get_item("status")?.and_then(|v| v.extract().ok());
+    let status_forcelist: Vec<u16> = d
+        .get_item("status_forcelist")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or_default();
+    let allowed_methods: Option<Vec<String>> = d
+        .get_item("allowed_methods")?
+        .and_then(|v| v.extract().ok());
+    let backoff_factor: f64 = d
+        .get_item("backoff_factor")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(0.0);
+    let backoff_max: f64 = d
+        .get_item("backoff_max")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(120.0);
+    let respect_retry_after_header: bool = d
+        .get_item("respect_retry_after_header")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(true);
+    let raise_on_status: bool = d
+        .get_item("raise_on_status")?
+        .and_then(|v| v.extract().ok())
+        .unwrap_or(true);
+
+    Ok(Some(RetryPolicy {
+        total,
+        connect,
+        read,
+        status,
+        status_forcelist,
+        allowed_methods,
+        backoff_factor,
+        backoff_max,
+        respect_retry_after_header,
+        raise_on_status,
+    }))
 }
 
 fn extract_multipart(list: &Bound<'_, PyList>) -> PyResult<Vec<MultipartField>> {

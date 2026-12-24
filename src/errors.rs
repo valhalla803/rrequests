@@ -18,6 +18,8 @@ pub enum CoreError {
     ChunkedEncoding(String),
     ContentDecoding(String),
     StreamConsumed(String),
+    Retry(String),
+    UnrewindableBody(String),
     JsonDecode {
         msg: String,
         doc: String,
@@ -88,6 +90,8 @@ impl CoreError {
             Self::ChunkedEncoding(m) => ("ChunkedEncodingError", m),
             Self::ContentDecoding(m) => ("ContentDecodingError", m),
             Self::StreamConsumed(m) => ("StreamConsumedError", m),
+            Self::Retry(m) => ("RetryError", m),
+            Self::UnrewindableBody(m) => ("UnrewindableBodyError", m),
             Self::Request(m) => ("RequestException", m),
             Self::JsonDecode { msg, doc, pos } => {
                 if let Ok(cls) = exc_mod.getattr("JSONDecodeError")
