@@ -153,6 +153,18 @@ class RequestsCookieJar(cookielib.CookieJar, MutableMapping[str, str]):
             raise KeyError(f"name={name!r}, domain={domain!r}, path={path!r}")
         return found
 
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_cookies_lock", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        import threading
+
+        self.__dict__.update(state)
+        if "_cookies_lock" not in self.__dict__:
+            self._cookies_lock = threading.RLock()  # type: ignore[attr-defined]
+
     def copy(self) -> RequestsCookieJar:
         clone = RequestsCookieJar()
         clone.set_policy(self.get_policy())
