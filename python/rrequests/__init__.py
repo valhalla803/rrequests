@@ -126,69 +126,32 @@ from .models import PreparedRequest, Request, Response
 from .sessions import AsyncSession, Session, session
 from .status_codes import codes
 
-# Set `rrequests.auto_async = True` to run synchronous request calls concurrently
-# on the Rust Tokio runtime without modifying existing synchronous code.
-auto_async: bool = False
+from . import _core
 
 __all__ = (
-    "AsyncSession",
-    "ConnectionError",
-    "ConnectTimeout",
-    "HTTPAdapter",
-    "HTTPError",
-    "JSONDecodeError",
-    "PreparedRequest",
-    "ReadTimeout",
-    "Request",
-    "RequestException",
-    "Response",
-    "Retry",
-    "RetryError",
-    "Session",
-    "Timeout",
-    "TooManyRedirects",
-    "URLRequired",
-    "adapters",
-    "adelete",
-    "aget",
-    "ahead",
-    "aoptions",
-    "apatch",
-    "apost",
-    "aput",
-    "arequest",
-    "asleep",
-    "auth",
-    "auto_async",
-    "auto_async_mode",
-    "certs",
-    "codes",
-    "cookies",
-    "delete",
-    "exceptions",
-    "gather",
-    "get",
-    "get_max_concurrency",
-    "head",
-    "help",
-    "hooks",
-    "map_concurrent",
-    "models",
-    "options",
-    "packages",
-    "patch",
-    "post",
-    "put",
-    "request",
-    "session",
-    "sessions",
-    "set_max_concurrency",
-    "sleep",
-    "sleep_sync",
-    "spawn",
-    "structures",
-    "utils",
-    "wait",
+    "AsyncSession", "ConnectionError", "ConnectTimeout", "HTTPAdapter", "HTTPError",
+    "JSONDecodeError", "PreparedRequest", "ReadTimeout", "Request", "RequestException",
+    "Response", "Retry", "RetryError", "Session", "Timeout", "TooManyRedirects",
+    "URLRequired", "adapters", "adelete", "aget", "ahead", "aoptions", "apatch",
+    "apost", "aput", "arequest", "asleep", "auth", "auto_async", "auto_async_mode",
+    "certs", "codes", "cookies", "delete", "exceptions", "gather", "get",
+    "get_max_concurrency", "head", "help", "hooks", "map_concurrent", "models",
+    "options", "packages", "patch", "post", "put", "request", "session", "sessions",
+    "set_max_concurrency", "sleep", "sleep_sync", "spawn", "structures", "utils", "wait",
 )
 
 logging.getLogger(__name__).addHandler(NullHandler())
+
+
+class _Module(sys.modules[__name__].__class__):
+    @property
+    def auto_async(self) -> bool:
+        return _core.get_auto_async()
+
+    @auto_async.setter
+    def auto_async(self, value: bool) -> None:
+        _core.set_auto_async(bool(value))
+
+
+sys.modules[__name__].__class__ = _Module
+
