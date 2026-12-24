@@ -72,10 +72,10 @@ where
             let loop_obj = loop_handle.bind(py);
             let future_obj = fut_handle.bind(py);
 
-            if let Ok(done) = future_obj.call_method0("done") {
-                if done.is_truthy().unwrap_or(false) {
-                    return;
-                }
+            if let Ok(done) = future_obj.call_method0("done")
+                && done.is_truthy().unwrap_or(false)
+            {
+                return;
             }
 
             match outcome {

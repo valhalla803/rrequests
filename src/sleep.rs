@@ -23,7 +23,9 @@ pub fn sleep_sync(py: Python<'_>, seconds: f64) -> PyResult<()> {
         return Ok(());
     }
     py.detach(|| {
-        runtime().block_on(tokio::time::sleep(dur));
+        runtime().block_on(async move {
+            tokio::time::sleep(dur).await;
+        });
     });
     Ok(())
 }

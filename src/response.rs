@@ -43,12 +43,12 @@ impl ResponseData {
 
         for part in ct.split(';').skip(1) {
             let trimmed = part.trim();
-            if let Some((key, val)) = trimmed.split_once('=') {
-                if key.trim().eq_ignore_ascii_case("charset") {
-                    let clean = val.trim().trim_matches(|c| c == '"' || c == '\'');
-                    if !clean.is_empty() {
-                        return Some(clean.to_owned());
-                    }
+            if let Some((key, val)) = trimmed.split_once('=')
+                && key.trim().eq_ignore_ascii_case("charset")
+            {
+                let clean = val.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !clean.is_empty() {
+                    return Some(clean.to_owned());
                 }
             }
         }
@@ -139,9 +139,6 @@ impl ResponseData {
 
                 let take = target.min(leftover.len());
                 let out: Vec<u8> = leftover.drain(..take).collect();
-                if leftover.is_empty() && response.is_none() {
-                    *guard = BodyState::Consumed;
-                }
                 Ok(Some(Bytes::from(out)))
             }
         }

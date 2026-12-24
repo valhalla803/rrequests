@@ -90,10 +90,10 @@ impl CoreError {
             Self::StreamConsumed(m) => ("StreamConsumedError", m),
             Self::Request(m) => ("RequestException", m),
             Self::JsonDecode { msg, doc, pos } => {
-                if let Ok(cls) = exc_mod.getattr("JSONDecodeError") {
-                    if let Ok(inst) = cls.call1((msg.as_str(), doc.as_str(), pos)) {
-                        return PyErr::from_value(inst);
-                    }
+                if let Ok(cls) = exc_mod.getattr("JSONDecodeError")
+                    && let Ok(inst) = cls.call1((msg.as_str(), doc.as_str(), pos))
+                {
+                    return PyErr::from_value(inst);
                 }
                 return pyo3::exceptions::PyValueError::new_err(msg);
             }

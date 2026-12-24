@@ -136,14 +136,12 @@ fn line_col_to_offset(doc: &str, line: usize, col: usize) -> usize {
     if line <= 1 {
         return col.saturating_sub(1).min(doc.len());
     }
-    let mut current_line = 1;
     let mut offset = 0;
-    for chunk in doc.split_inclusive('\n') {
+    for (current_line, chunk) in (1..).zip(doc.split_inclusive('\n')) {
         if current_line == line {
             return (offset + col.saturating_sub(1)).min(doc.len());
         }
         offset += chunk.len();
-        current_line += 1;
     }
     doc.len()
 }

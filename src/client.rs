@@ -347,11 +347,9 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
                     .retain(|(k, _)| !k.eq_ignore_ascii_case(AUTHORIZATION.as_str()));
             }
 
-            if status_code == 303 && spec.method != Method::HEAD {
-                spec.method = Method::GET;
-                spec.body = RequestBody::Empty;
-                strip_body_headers(&mut spec.headers);
-            } else if matches!(status_code, 301 | 302) && spec.method == Method::POST {
+            let should_switch_to_get = (status_code == 303 && spec.method != Method::HEAD)
+                || (matches!(status_code, 301 | 302) && spec.method == Method::POST);
+            if should_switch_to_get {
                 spec.method = Method::GET;
                 spec.body = RequestBody::Empty;
                 strip_body_headers(&mut spec.headers);
@@ -569,12 +567,12 @@ fn extract_cert(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<ClientCert>> 
     if let Ok(s) = v.cast::<PyString>() {
         return Ok(Some(ClientCert::SinglePem(s.to_str()?.to_owned())));
     }
-    if let Ok(tup) = v.cast::<PyTuple>() {
-        if tup.len() == 2 {
-            let cert_p: String = tup.get_item(0)?.extract()?;
-            let key_p: String = tup.get_item(1)?.extract()?;
-            return Ok(Some(ClientCert::CertAndKey(cert_p, key_p)));
-        }
+    if let Ok(tup) = v.cast::<PyTuple>()
+        && tup.len() == 2
+    {
+        let cert_p: String = tup.get_item(0)?.extract()?;
+        let key_p: String = tup.get_item(1)?.extract()?;
+        return Ok(Some(ClientCert::CertAndKey(cert_p, key_p)));
     }
     Ok(None)
 }
