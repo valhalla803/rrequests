@@ -40,10 +40,10 @@ pub fn build_fast_request_spec(
         append_query_params(&mut parsed_url, rp)?;
     }
 
-    // Extract & strip embedded URL credentials (`http://user:pass@host`).
-    let url_str_before = parsed_url.as_str().to_owned();
-    let url_auth = get_auth_from_url(&url_str_before);
-    let effective_auth = if !url_auth.0.is_empty() || !url_auth.1.is_empty() {
+    // Extract & strip embedded URL credentials (`http://user:pass@host`) without re-parsing.
+    let effective_auth = if !parsed_url.username().is_empty() || parsed_url.password().is_some() {
+        let url_str_before = parsed_url.as_str().to_owned();
+        let url_auth = get_auth_from_url(&url_str_before);
         let stripped = urldefragauth(&url_str_before);
         if let Ok(clean_url) = url::Url::parse(&stripped) {
             parsed_url = clean_url;
@@ -63,10 +63,9 @@ pub fn build_fast_request_spec(
         && !rh.is_none()
     {
         merge_headers_from_py(py, &mut headers, rh)?;
-    }
-
-    for (name, val) in &headers {
-        validate_header_pair(name, val).map_err(|e| e.into_py_err(py))?;
+        for (name, val) in &headers {
+            validate_header_pair(name, val).map_err(|e| e.into_py_err(py))?;
+        }
     }
 
     if let Some((user, pass)) = effective_auth {

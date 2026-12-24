@@ -1,13 +1,18 @@
+use std::fmt;
+
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
-use serde_json::{Map, Number, Value};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use crate::errors::CoreError;
 
+/// Serializes a Python object directly into UTF-8 JSON bytes without building
+/// an intermediate `serde_json::Value` tree.
 pub fn py_to_json_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
-    let val = py_to_value(obj)?;
-    serde_json::to_vec(&val).map_err(|e| PyValueError::new_err(e.to_string()))
+    let mut buf = Vec::with_capacity(256);
+    write_py_json(&mut buf, obj)?;
+    Ok(buf)
 }
 
 #[pyfunction]
@@ -21,87 +26,176 @@ pub fn json_loads(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> {
     json_bytes_to_py(py, data)
 }
 
+/// Parses UTF-8 JSON bytes directly into Python objects using a streaming
+/// `serde::de::DeserializeSeed`, avoiding any intermediate DOM allocation.
 pub fn json_bytes_to_py(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> {
-    let parsed: Result<Value, CoreError> = py.detach(|| {
-        let slice = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
-        serde_json::from_slice(slice).map_err(|e| {
+    let slice = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+    let mut de = serde_json::Deserializer::from_slice(slice);
+    let seed = PySeed { py };
+    let val = match seed.deserialize(&mut de) {
+        Ok(v) => v,
+        Err(e) => {
             let doc = String::from_utf8_lossy(slice).into_owned();
             let pos = line_col_to_offset(&doc, e.line(), e.column());
-            CoreError::JsonDecode {
+            return Err(CoreError::JsonDecode {
                 msg: e.to_string(),
                 doc,
                 pos,
             }
-        })
-    });
-
-    let val = parsed.map_err(|e| e.into_py_err(py))?;
-    value_to_py(py, &val)
+            .into_py_err(py));
+        }
+    };
+    if let Err(e) = de.end() {
+        let doc = String::from_utf8_lossy(slice).into_owned();
+        let pos = line_col_to_offset(&doc, e.line(), e.column());
+        return Err(CoreError::JsonDecode {
+            msg: e.to_string(),
+            doc,
+            pos,
+        }
+        .into_py_err(py));
+    }
+    Ok(val)
 }
 
-fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
+#[inline]
+fn write_json_str(buf: &mut Vec<u8>, s: &str) {
+    buf.push(b'"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            0x08 => b"\\b",
+            0x0c => b"\\f",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    buf.extend_from_slice(&bytes[start..i]);
+                }
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                buf.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0xf) as usize],
+                ]);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            buf.extend_from_slice(&bytes[start..i]);
+        }
+        buf.extend_from_slice(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        buf.extend_from_slice(&bytes[start..]);
+    }
+    buf.push(b'"');
+}
+
+fn write_py_json(buf: &mut Vec<u8>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
     if obj.is_none() {
-        return Ok(Value::Null);
+        buf.extend_from_slice(b"null");
+        return Ok(());
+    }
+    if let Ok(s) = obj.cast::<PyString>() {
+        write_json_str(buf, s.to_str()?);
+        return Ok(());
     }
     if obj.is_instance_of::<PyBool>() {
-        return Ok(Value::Bool(obj.extract()?));
+        if obj.extract::<bool>()? {
+            buf.extend_from_slice(b"true");
+        } else {
+            buf.extend_from_slice(b"false");
+        }
+        return Ok(());
     }
     if let Ok(i) = obj.cast::<PyInt>() {
         if let Ok(v) = i.extract::<i64>() {
-            return Ok(Value::Number(Number::from(v)));
+            let _ = serde_json::to_writer(&mut *buf, &v);
+            return Ok(());
         }
         if let Ok(v) = i.extract::<u64>() {
-            return Ok(Value::Number(Number::from(v)));
+            let _ = serde_json::to_writer(&mut *buf, &v);
+            return Ok(());
         }
         let s = i.str()?;
-        let parsed: Value = serde_json::from_str(s.to_str()?)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        return Ok(parsed);
+        buf.extend_from_slice(s.to_str()?.as_bytes());
+        return Ok(());
     }
     if let Ok(f) = obj.cast::<PyFloat>() {
         let v: f64 = f.extract()?;
-        let num = Number::from_f64(v).ok_or_else(|| {
-            PyValueError::new_err("Out of range float values are not JSON compliant")
-        })?;
-        return Ok(Value::Number(num));
-    }
-    if let Ok(s) = obj.cast::<PyString>() {
-        return Ok(Value::String(s.to_str()?.to_owned()));
+        if !v.is_finite() {
+            return Err(PyValueError::new_err(
+                "Out of range float values are not JSON compliant",
+            ));
+        }
+        serde_json::to_writer(&mut *buf, &v).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        return Ok(());
     }
     if let Ok(list) = obj.cast::<PyList>() {
-        let mut out = Vec::with_capacity(list.len());
-        for item in list.iter() {
-            out.push(py_to_value(&item)?);
+        buf.push(b'[');
+        for (idx, item) in list.iter().enumerate() {
+            if idx > 0 {
+                buf.push(b',');
+            }
+            write_py_json(buf, &item)?;
         }
-        return Ok(Value::Array(out));
-    }
-    if let Ok(tup) = obj.cast::<PyTuple>() {
-        let mut out = Vec::with_capacity(tup.len());
-        for item in tup.iter() {
-            out.push(py_to_value(&item)?);
-        }
-        return Ok(Value::Array(out));
+        buf.push(b']');
+        return Ok(());
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut map = Map::with_capacity(dict.len());
+        buf.push(b'{');
+        let mut first = true;
         for (k, v) in dict.iter() {
-            let key = if let Ok(ks) = k.cast::<PyString>() {
-                ks.to_str()?.to_owned()
+            if !first {
+                buf.push(b',');
+            }
+            first = false;
+            if let Ok(ks) = k.cast::<PyString>() {
+                write_json_str(buf, ks.to_str()?);
             } else if k.is_none() {
-                "null".to_owned()
+                buf.extend_from_slice(b"\"null\"");
             } else if k.is_instance_of::<PyBool>() {
-                if k.extract::<bool>()? { "true" } else { "false" }.to_owned()
+                buf.extend_from_slice(if k.extract::<bool>()? {
+                    b"\"true\""
+                } else {
+                    b"\"false\""
+                });
             } else if k.is_instance_of::<PyInt>() || k.is_instance_of::<PyFloat>() {
-                k.str()?.to_str()?.to_owned()
+                let s = k.str()?;
+                write_json_str(buf, s.to_str()?);
             } else {
                 return Err(PyTypeError::new_err(format!(
                     "keys must be str, int, float, bool or None, not {}",
                     k.get_type().name()?
                 )));
-            };
-            map.insert(key, py_to_value(&v)?);
+            }
+            buf.push(b':');
+            write_py_json(buf, &v)?;
         }
-        return Ok(Value::Object(map));
+        buf.push(b'}');
+        return Ok(());
+    }
+    if let Ok(tup) = obj.cast::<PyTuple>() {
+        buf.push(b'[');
+        for (idx, item) in tup.iter().enumerate() {
+            if idx > 0 {
+                buf.push(b',');
+            }
+            write_py_json(buf, &item)?;
+        }
+        buf.push(b']');
+        return Ok(());
     }
 
     Err(PyTypeError::new_err(format!(
@@ -110,36 +204,115 @@ fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     )))
 }
 
-fn value_to_py(py: Python<'_>, val: &Value) -> PyResult<Py<PyAny>> {
-    match val {
-        Value::Null => Ok(py.None()),
-        Value::Bool(b) => Ok(PyBool::new(py, *b).to_owned().into_any().unbind()),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(i.into_pyobject(py)?.into_any().unbind())
-            } else if let Some(u) = n.as_u64() {
-                Ok(u.into_pyobject(py)?.into_any().unbind())
-            } else if let Some(f) = n.as_f64() {
-                Ok(f.into_pyobject(py)?.into_any().unbind())
-            } else {
-                Ok(py.None())
-            }
+#[derive(Copy, Clone)]
+struct PySeed<'py> {
+    py: Python<'py>,
+}
+
+impl<'de, 'py> DeserializeSeed<'de> for PySeed<'py> {
+    type Value = Py<PyAny>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(PyVisitor { py: self.py })
+    }
+}
+
+struct PyVisitor<'py> {
+    py: Python<'py>,
+}
+
+impl<'de, 'py> Visitor<'de> for PyVisitor<'py> {
+    type Value = Py<PyAny>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(self.py.None())
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(PyBool::new(self.py, v).to_owned().into_any().unbind())
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        v.into_pyobject(self.py)
+            .map(|o| o.into_any().unbind())
+            .map_err(E::custom)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        v.into_pyobject(self.py)
+            .map(|o| o.into_any().unbind())
+            .map_err(E::custom)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        v.into_pyobject(self.py)
+            .map(|o| o.into_any().unbind())
+            .map_err(E::custom)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(PyString::new(self.py, v).into_any().unbind())
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(PyString::new(self.py, &v).into_any().unbind())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        let seed = PySeed { py: self.py };
+        while let Some(elem) = seq.next_element_seed(seed)? {
+            items.push(elem);
         }
-        Value::String(s) => Ok(PyString::new(py, s).into_any().unbind()),
-        Value::Array(arr) => {
-            let list = PyList::empty(py);
-            for item in arr {
-                list.append(value_to_py(py, item)?)?;
-            }
-            Ok(list.into_any().unbind())
+        PyList::new(self.py, items)
+            .map(|l| l.into_any().unbind())
+            .map_err(serde::de::Error::custom)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let dict = PyDict::new(self.py);
+        let seed = PySeed { py: self.py };
+        while let Some(key) = map.next_key_seed(PyKeySeed { py: self.py })? {
+            let val = map.next_value_seed(seed)?;
+            dict.set_item(key, val).map_err(serde::de::Error::custom)?;
         }
-        Value::Object(map) => {
-            let dict = PyDict::new(py);
-            for (k, v) in map {
-                dict.set_item(k, value_to_py(py, v)?)?;
-            }
-            Ok(dict.into_any().unbind())
-        }
+        Ok(dict.into_any().unbind())
+    }
+}
+
+struct PyKeySeed<'py> {
+    py: Python<'py>,
+}
+
+impl<'de, 'py> DeserializeSeed<'de> for PyKeySeed<'py> {
+    type Value = Py<PyString>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(PyKeyVisitor { py: self.py })
+    }
+}
+
+struct PyKeyVisitor<'py> {
+    py: Python<'py>,
+}
+
+impl<'de, 'py> Visitor<'de> for PyKeyVisitor<'py> {
+    type Value = Py<PyString>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object key string")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(PyString::new(self.py, v).unbind())
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(PyString::new(self.py, &v).unbind())
     }
 }
 

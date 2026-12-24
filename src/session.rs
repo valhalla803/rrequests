@@ -89,13 +89,17 @@ fn extract_basic_auth_pair(py: Python<'_>, auth: &Bound<'_, PyAny>) -> PyResult<
     Ok(None)
 }
 
+static HAS_HOME_NETRC: OnceLock<bool> = OnceLock::new();
+
 fn get_netrc_auth_opt(py: Python<'_>, url: &str) -> Option<(String, String)> {
-    // Fast skip if no ~/.netrc and no NETRC env var exist.
     if std::env::var_os("NETRC").is_none() {
-        let home = std::env::var_os("HOME")?;
-        let p1 = std::path::Path::new(&home).join(".netrc");
-        let p2 = std::path::Path::new(&home).join("_netrc");
-        if !p1.exists() && !p2.exists() {
+        let has_home = *HAS_HOME_NETRC.get_or_init(|| {
+            std::env::var_os("HOME").is_some_and(|home| {
+                let base = std::path::Path::new(&home);
+                base.join(".netrc").exists() || base.join("_netrc").exists()
+            })
+        });
+        if !has_home {
             return None;
         }
     }
@@ -941,6 +945,12 @@ impl Session {
         url: &str,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<Response>> {
+        if kwargs.is_none_or(|d| d.is_empty()) {
+            return Self::request(
+                slf, py, "GET", url, None, None, None, None, None, None, None, true, None, None,
+                None, None, None, None, None,
+            );
+        }
         let kw = ensure_kw(py, kwargs)?;
         if !kw.contains("allow_redirects")? {
             kw.set_item("allow_redirects", true)?;
@@ -955,6 +965,12 @@ impl Session {
         url: &str,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<Response>> {
+        if kwargs.is_none_or(|d| d.is_empty()) {
+            return Self::request(
+                slf, py, "OPTIONS", url, None, None, None, None, None, None, None, true, None,
+                None, None, None, None, None, None,
+            );
+        }
         let kw = ensure_kw(py, kwargs)?;
         if !kw.contains("allow_redirects")? {
             kw.set_item("allow_redirects", true)?;
@@ -969,6 +985,12 @@ impl Session {
         url: &str,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<Response>> {
+        if kwargs.is_none_or(|d| d.is_empty()) {
+            return Self::request(
+                slf, py, "HEAD", url, None, None, None, None, None, None, None, false, None, None,
+                None, None, None, None, None,
+            );
+        }
         let kw = ensure_kw(py, kwargs)?;
         if !kw.contains("allow_redirects")? {
             kw.set_item("allow_redirects", false)?;
@@ -985,6 +1007,12 @@ impl Session {
         json: Option<&Bound<'_, PyAny>>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<Response>> {
+        if kwargs.is_none_or(|d| d.is_empty()) {
+            return Self::request(
+                slf, py, "POST", url, None, data, None, None, None, None, None, true, None, None,
+                None, None, None, json, None,
+            );
+        }
         let kw = ensure_kw(py, kwargs)?;
         if let Some(d) = data {
             kw.set_item("data", d)?;
@@ -1003,6 +1031,12 @@ impl Session {
         data: Option<&Bound<'_, PyAny>>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<Response>> {
+        if kwargs.is_none_or(|d| d.is_empty()) {
+            return Self::request(
+                slf, py, "PUT", url, None, data, None, None, None, None, None, true, None, None,
+                None, None, None, None, None,
+            );
+        }
         let kw = ensure_kw(py, kwargs)?;
         if let Some(d) = data {
             kw.set_item("data", d)?;
@@ -1018,6 +1052,12 @@ impl Session {
         data: Option<&Bound<'_, PyAny>>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<Response>> {
+        if kwargs.is_none_or(|d| d.is_empty()) {
+            return Self::request(
+                slf, py, "PATCH", url, None, data, None, None, None, None, None, true, None, None,
+                None, None, None, None, None,
+            );
+        }
         let kw = ensure_kw(py, kwargs)?;
         if let Some(d) = data {
             kw.set_item("data", d)?;
@@ -1032,6 +1072,12 @@ impl Session {
         url: &str,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<Response>> {
+        if kwargs.is_none_or(|d| d.is_empty()) {
+            return Self::request(
+                slf, py, "DELETE", url, None, None, None, None, None, None, None, true, None, None,
+                None, None, None, None, None,
+            );
+        }
         let kw = ensure_kw(py, kwargs)?;
         call_request_kw(slf, "DELETE", url, &kw)
     }
@@ -1044,6 +1090,12 @@ impl Session {
         url: &str,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<Response>> {
+        if kwargs.is_none_or(|d| d.is_empty()) {
+            return Self::request(
+                slf, py, method, url, None, None, None, None, None, None, None, true, None, None,
+                None, None, None, None, Some(true),
+            );
+        }
         let kw = ensure_kw(py, kwargs)?;
         kw.set_item("auto_async", true)?;
         call_request_kw(slf, method, url, &kw)
@@ -1056,6 +1108,12 @@ impl Session {
         url: &str,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<Response>> {
+        if kwargs.is_none_or(|d| d.is_empty()) {
+            return Self::request(
+                slf, py, "GET", url, None, None, None, None, None, None, None, true, None, None,
+                None, None, None, None, Some(true),
+            );
+        }
         let kw = ensure_kw(py, kwargs)?;
         if !kw.contains("allow_redirects")? {
             kw.set_item("allow_redirects", true)?;
@@ -1071,6 +1129,12 @@ impl Session {
         url: &str,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<Response>> {
+        if kwargs.is_none_or(|d| d.is_empty()) {
+            return Self::request(
+                slf, py, "OPTIONS", url, None, None, None, None, None, None, None, true, None,
+                None, None, None, None, None, Some(true),
+            );
+        }
         let kw = ensure_kw(py, kwargs)?;
         if !kw.contains("allow_redirects")? {
             kw.set_item("allow_redirects", true)?;
@@ -1086,6 +1150,12 @@ impl Session {
         url: &str,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<Response>> {
+        if kwargs.is_none_or(|d| d.is_empty()) {
+            return Self::request(
+                slf, py, "HEAD", url, None, None, None, None, None, None, None, false, None, None,
+                None, None, None, None, Some(true),
+            );
+        }
         let kw = ensure_kw(py, kwargs)?;
         if !kw.contains("allow_redirects")? {
             kw.set_item("allow_redirects", false)?;
@@ -1103,6 +1173,12 @@ impl Session {
         json: Option<&Bound<'_, PyAny>>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<Response>> {
+        if kwargs.is_none_or(|d| d.is_empty()) {
+            return Self::request(
+                slf, py, "POST", url, None, data, None, None, None, None, None, true, None, None,
+                None, None, None, json, Some(true),
+            );
+        }
         let kw = ensure_kw(py, kwargs)?;
         if let Some(d) = data {
             kw.set_item("data", d)?;
@@ -1122,6 +1198,12 @@ impl Session {
         data: Option<&Bound<'_, PyAny>>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<Response>> {
+        if kwargs.is_none_or(|d| d.is_empty()) {
+            return Self::request(
+                slf, py, "PUT", url, None, data, None, None, None, None, None, true, None, None,
+                None, None, None, None, Some(true),
+            );
+        }
         let kw = ensure_kw(py, kwargs)?;
         if let Some(d) = data {
             kw.set_item("data", d)?;
@@ -1138,6 +1220,12 @@ impl Session {
         data: Option<&Bound<'_, PyAny>>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<Response>> {
+        if kwargs.is_none_or(|d| d.is_empty()) {
+            return Self::request(
+                slf, py, "PATCH", url, None, data, None, None, None, None, None, true, None, None,
+                None, None, None, None, Some(true),
+            );
+        }
         let kw = ensure_kw(py, kwargs)?;
         if let Some(d) = data {
             kw.set_item("data", d)?;
@@ -1153,6 +1241,12 @@ impl Session {
         url: &str,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<Response>> {
+        if kwargs.is_none_or(|d| d.is_empty()) {
+            return Self::request(
+                slf, py, "DELETE", url, None, None, None, None, None, None, None, true, None, None,
+                None, None, None, None, Some(true),
+            );
+        }
         let kw = ensure_kw(py, kwargs)?;
         kw.set_item("auto_async", true)?;
         call_request_kw(slf, "DELETE", url, &kw)

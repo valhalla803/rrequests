@@ -21,6 +21,7 @@ http = "1"
 md-5 = "0.10"
 pyo3 = { version = "0.29", features = ["abi3-py310", "extension-module"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "deflate", "cookies", "socks", "stream", "multipart"] }
+serde = "1"
 serde_json = "1"
 sha1 = "0.10"
 sha2 = "0.10"

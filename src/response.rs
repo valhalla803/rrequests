@@ -59,6 +59,15 @@ impl ResponseData {
         None
     }
 
+    #[inline]
+    pub fn try_buffered_bytes(&self) -> Option<Bytes> {
+        let guard = self.body.try_lock().ok()?;
+        match &*guard {
+            BodyState::Buffered(b) => Some(b.clone()),
+            _ => None,
+        }
+    }
+
     pub async fn read_all_bytes(&self) -> Result<Bytes, CoreError> {
         let mut guard = self.body.lock().await;
         match &mut *guard {
@@ -410,6 +419,9 @@ impl NativeResponse {
 
     pub fn content(&self, py: Python<'_>) -> PyResult<Py<PyBytes>> {
         let data = self.resolve_data(py)?;
+        if let Some(bytes) = data.try_buffered_bytes() {
+            return Ok(PyBytes::new(py, &bytes).unbind());
+        }
         let bytes = py
             .detach(move || runtime().block_on(data.read_all_bytes()))
             .map_err(|e| e.into_py_err(py))?;
@@ -431,6 +443,13 @@ impl NativeResponse {
     #[pyo3(signature = (encoding = None))]
     pub fn text(&self, py: Python<'_>, encoding: Option<&str>) -> PyResult<String> {
         let data = self.resolve_data(py)?;
+        if let Some(bytes) = data.try_buffered_bytes() {
+            let enc_name = encoding
+                .map(str::to_owned)
+                .or_else(|| data.header_encoding())
+                .unwrap_or_else(|| "utf-8".to_owned());
+            return Ok(decode_bytes(&bytes, &enc_name));
+        }
         let override_enc = encoding.map(|s| s.to_owned());
         let decoded = py
             .detach(move || {
@@ -466,6 +485,9 @@ impl NativeResponse {
 
     pub fn json(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let data = self.resolve_data(py)?;
+        if let Some(bytes) = data.try_buffered_bytes() {
+            return json_bytes_to_py(py, &bytes);
+        }
         let bytes = py
             .detach(move || runtime().block_on(data.read_all_bytes()))
             .map_err(|e| e.into_py_err(py))?;

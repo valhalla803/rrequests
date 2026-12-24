@@ -1081,6 +1081,7 @@ dependencies = [
  "md-5",
  "pyo3",
  "reqwest",
+ "serde",
  "serde_json",
  "sha1",
  "sha2",
