@@ -50,7 +50,7 @@ impl CaseInsensitiveDict {
             let val_str = if let Ok(s) = val_obj.extract::<String>() {
                 s
             } else {
-                val_obj.str()?.to_str()?.to_owned()
+                val_obj.str()?.to_cow()?.into_owned()
             };
             out.push((e.original.clone(), val_str));
         }
@@ -382,7 +382,7 @@ impl CaseInsensitiveDict {
                 dict.set_item(&e.original, e.value.bind(py))?;
             }
         }
-        Ok(dict.repr()?.to_str()?.to_owned())
+        Ok(dict.repr()?.to_cow()?.into_owned())
     }
 
     pub fn __reduce__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {

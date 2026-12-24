@@ -60,12 +60,12 @@ fn read_file_bytes<'py>(py: Python<'py>, fileobj: &Bound<'py, PyAny>) -> PyResul
         return Ok(PyBytes::new(py, unsafe { ba.as_bytes() }));
     }
     if let Ok(s) = fileobj.cast::<PyString>() {
-        return Ok(PyBytes::new(py, s.to_str()?.as_bytes()));
+        return Ok(PyBytes::new(py, s.to_cow()?.as_bytes()));
     }
     if let Ok(read_fn) = fileobj.getattr("read") {
         let raw = read_fn.call0()?;
         if let Ok(s) = raw.cast::<PyString>() {
-            return Ok(PyBytes::new(py, s.to_str()?.as_bytes()));
+            return Ok(PyBytes::new(py, s.to_cow()?.as_bytes()));
         }
         if let Ok(b) = raw.cast::<PyBytes>() {
             return Ok(b.clone());
@@ -75,7 +75,7 @@ fn read_file_bytes<'py>(py: Python<'py>, fileobj: &Bound<'py, PyAny>) -> PyResul
         return Ok(converted.cast::<PyBytes>()?.clone());
     }
     let s = fileobj.str()?;
-    Ok(PyBytes::new(py, s.to_str()?.as_bytes()))
+    Ok(PyBytes::new(py, s.to_cow()?.as_bytes()))
 }
 
 fn encode_multipart_fields<'py>(
@@ -99,20 +99,20 @@ fn encode_multipart_fields<'py>(
                 let (Some(k), Some(vs)) = (it.next(), it.next()) else {
                     continue;
                 };
-                let k_str = k?.str()?.to_str()?.to_owned();
+                let k_str = k?.str()?.to_cow()?.into_owned();
                 let vs = vs?;
                 if vs.is_instance_of::<PyString>()
                     || vs.is_instance_of::<PyBytes>()
                     || vs.try_iter().is_err()
                 {
                     if !vs.is_none() {
-                        fields.append(("text", k_str, vs.str()?.to_str()?.to_owned()))?;
+                        fields.append(("text", k_str, vs.str()?.to_cow()?.into_owned()))?;
                     }
                 } else {
                     for v in vs.try_iter()? {
                         let v = v?;
                         if !v.is_none() {
-                            fields.append(("text", k_str.clone(), v.str()?.to_str()?.to_owned()))?;
+                            fields.append(("text", k_str.clone(), v.str()?.to_cow()?.into_owned()))?;
                         }
                     }
                 }
@@ -126,7 +126,7 @@ fn encode_multipart_fields<'py>(
             let (Some(k), Some(v)) = (it.next(), it.next()) else {
                 continue;
             };
-            let k_str = k?.str()?.to_str()?.to_owned();
+            let k_str = k?.str()?.to_cow()?.into_owned();
             let v = v?;
 
             let filename: Option<String>;
@@ -141,7 +141,7 @@ fn encode_multipart_fields<'py>(
                     filename = if fn_obj.is_none() {
                         None
                     } else {
-                        Some(fn_obj.str()?.to_str()?.to_owned())
+                        Some(fn_obj.str()?.to_cow()?.into_owned())
                     };
                     fileobj = v.get_item(1)?;
                 } else if len == 3 {
@@ -149,28 +149,28 @@ fn encode_multipart_fields<'py>(
                     filename = if fn_obj.is_none() {
                         None
                     } else {
-                        Some(fn_obj.str()?.to_str()?.to_owned())
+                        Some(fn_obj.str()?.to_cow()?.into_owned())
                     };
                     fileobj = v.get_item(1)?;
                     let ct_obj = v.get_item(2)?;
                     content_type = if ct_obj.is_none() {
                         None
                     } else {
-                        Some(ct_obj.str()?.to_str()?.to_owned())
+                        Some(ct_obj.str()?.to_cow()?.into_owned())
                     };
                 } else if len == 4 {
                     let fn_obj = v.get_item(0)?;
                     filename = if fn_obj.is_none() {
                         None
                     } else {
-                        Some(fn_obj.str()?.to_str()?.to_owned())
+                        Some(fn_obj.str()?.to_cow()?.into_owned())
                     };
                     fileobj = v.get_item(1)?;
                     let ct_obj = v.get_item(2)?;
                     content_type = if ct_obj.is_none() {
                         None
                     } else {
-                        Some(ct_obj.str()?.to_str()?.to_owned())
+                        Some(ct_obj.str()?.to_cow()?.into_owned())
                     };
                     let hdrs_obj = v.get_item(3)?;
                     if !hdrs_obj.is_none() && hdrs_obj.is_truthy()? {
@@ -179,8 +179,8 @@ fn encode_multipart_fields<'py>(
                             let mut hit = h_pair.try_iter()?;
                             if let (Some(hk), Some(hv)) = (hit.next(), hit.next()) {
                                 part_headers.push((
-                                    hk?.str()?.to_str()?.to_owned(),
-                                    hv?.str()?.to_str()?.to_owned(),
+                                    hk?.str()?.to_cow()?.into_owned(),
+                                    hv?.str()?.to_cow()?.into_owned(),
                                 ));
                             }
                         }
@@ -511,7 +511,7 @@ impl PreparedRequest {
         let raw = if let Ok(b) = u_obj.cast::<PyBytes>() {
             String::from_utf8_lossy(b.as_bytes()).into_owned()
         } else {
-            u_obj.str()?.to_str()?.to_owned()
+            u_obj.str()?.to_cow()?.into_owned()
         };
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -580,12 +580,12 @@ impl PreparedRequest {
                 let s_name = if let Ok(b) = name.cast::<PyBytes>() {
                     b.as_bytes().iter().map(|&c| c as char).collect()
                 } else {
-                    name.str()?.to_str()?.to_owned()
+                    name.str()?.to_cow()?.into_owned()
                 };
                 let s_val = if let Ok(b) = value.cast::<PyBytes>() {
                     b.as_bytes().iter().map(|&c| c as char).collect()
                 } else {
-                    value.str()?.to_str()?.to_owned()
+                    value.str()?.to_cow()?.into_owned()
                 };
                 cid.insert_pair(py, s_name, s_val)?;
             }
@@ -655,7 +655,7 @@ impl PreparedRequest {
             self.body = b.clone_ref(py).into_any();
             self._native_body_bytes = Some(b);
         } else if let Ok(s) = d.cast::<PyString>() {
-            let b = PyBytes::new(py, s.to_str()?.as_bytes()).unbind();
+            let b = PyBytes::new(py, s.to_cow()?.as_bytes()).unbind();
             self.body = b.clone_ref(py).into_any();
             self._native_body_bytes = Some(b);
         } else if d.hasattr("read")? {
@@ -678,7 +678,7 @@ impl PreparedRequest {
                 let (Some(k), Some(vs)) = (it.next(), it.next()) else {
                     continue;
                 };
-                let k_str = k?.str()?.to_str()?.to_owned();
+                let k_str = k?.str()?.to_cow()?.into_owned();
                 let vs = vs?;
                 if vs.is_none() {
                     continue;
@@ -687,12 +687,12 @@ impl PreparedRequest {
                     || vs.is_instance_of::<PyBytes>()
                     || vs.try_iter().is_err()
                 {
-                    pairs.push((k_str, vs.str()?.to_str()?.to_owned()));
+                    pairs.push((k_str, vs.str()?.to_cow()?.into_owned()));
                 } else {
                     for v in vs.try_iter()? {
                         let v = v?;
                         if !v.is_none() {
-                            pairs.push((k_str.clone(), v.str()?.to_str()?.to_owned()));
+                            pairs.push((k_str.clone(), v.str()?.to_cow()?.into_owned()));
                         }
                     }
                 }
@@ -719,7 +719,7 @@ impl PreparedRequest {
             self._native_stream_body = Some(d.clone().unbind());
         } else {
             let s = d.str()?;
-            let b = PyBytes::new(py, s.to_str()?.as_bytes()).unbind();
+            let b = PyBytes::new(py, s.to_cow()?.as_bytes()).unbind();
             self.body = b.clone_ref(py).into_any();
             self._native_body_bytes = Some(b);
         }

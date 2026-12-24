@@ -61,12 +61,12 @@ fn extract_basic_auth_pair(py: Python<'_>, auth: &Bound<'_, PyAny>) -> PyResult<
         let us = if let Ok(b) = u.cast::<PyBytes>() {
             b.as_bytes().iter().map(|&c| c as char).collect()
         } else {
-            u.str()?.to_str()?.to_owned()
+            u.str()?.to_cow()?.into_owned()
         };
         let ps = if let Ok(b) = p.cast::<PyBytes>() {
             b.as_bytes().iter().map(|&c| c as char).collect()
         } else {
-            p.str()?.to_str()?.to_owned()
+            p.str()?.to_cow()?.into_owned()
         };
         return Ok(Some((us, ps)));
     }
@@ -77,12 +77,12 @@ fn extract_basic_auth_pair(py: Python<'_>, auth: &Bound<'_, PyAny>) -> PyResult<
         let us = if let Ok(b) = u.cast::<PyBytes>() {
             b.as_bytes().iter().map(|&c| c as char).collect()
         } else {
-            u.str()?.to_str()?.to_owned()
+            u.str()?.to_cow()?.into_owned()
         };
         let ps = if let Ok(b) = p.cast::<PyBytes>() {
             b.as_bytes().iter().map(|&c| c as char).collect()
         } else {
-            p.str()?.to_str()?.to_owned()
+            p.str()?.to_cow()?.into_owned()
         };
         return Ok(Some((us, ps)));
     }

@@ -334,11 +334,11 @@ pub fn append_query_params(url: &mut Url, params: &Bound<'_, PyAny>) -> PyResult
         return Ok(());
     }
     if let Ok(s) = params.cast::<PyString>() {
-        let qs = s.to_str()?;
+        let qs = s.to_cow()?;
         if !qs.is_empty() {
             let merged = match url.query() {
                 Some(existing) if !existing.is_empty() => format!("{existing}&{qs}"),
-                _ => qs.to_owned(),
+                _ => qs.into_owned(),
             };
             url.set_query(Some(&merged));
         }
@@ -395,12 +395,12 @@ fn collect_param_value(
 
 fn py_to_str(obj: &Bound<'_, PyAny>) -> PyResult<String> {
     if let Ok(s) = obj.cast::<PyString>() {
-        return Ok(s.to_str()?.to_owned());
+        return Ok(s.to_cow()?.into_owned());
     }
     if let Ok(b) = obj.cast::<pyo3::types::PyBytes>() {
         return Ok(String::from_utf8_lossy(b.as_bytes()).into_owned());
     }
-    Ok(obj.str()?.to_str()?.to_owned())
+    Ok(obj.str()?.to_cow()?.into_owned())
 }
 
 pub fn validate_header_pair(name: &str, value: &str) -> Result<(), CoreError> {
@@ -492,7 +492,7 @@ pub fn check_header_validity(header: &Bound<'_, PyAny>) -> PyResult<()> {
         .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("Expected 2-tuple"))??;
 
     let s_name = if let Ok(s) = name.cast::<PyString>() {
-        s.to_str()?.to_owned()
+        s.to_cow()?.into_owned()
     } else if let Ok(b) = name.cast::<pyo3::types::PyBytes>() {
         b.as_bytes().iter().map(|&c| c as char).collect()
     } else {
@@ -504,7 +504,7 @@ pub fn check_header_validity(header: &Bound<'_, PyAny>) -> PyResult<()> {
     };
 
     let s_val = if let Ok(s) = value.cast::<PyString>() {
-        s.to_str()?.to_owned()
+        s.to_cow()?.into_owned()
     } else if let Ok(b) = value.cast::<pyo3::types::PyBytes>() {
         b.as_bytes().iter().map(|&c| c as char).collect()
     } else {
@@ -743,7 +743,7 @@ pub fn guess_filename(obj: &Bound<'_, PyAny>) -> Option<String> {
 #[pyfunction]
 pub fn encode_params(data: &Bound<'_, PyAny>) -> PyResult<String> {
     if let Ok(s) = data.cast::<PyString>() {
-        return Ok(s.to_str()?.to_owned());
+        return Ok(s.to_cow()?.into_owned());
     }
     if let Ok(b) = data.cast::<pyo3::types::PyBytes>() {
         return Ok(String::from_utf8_lossy(b.as_bytes()).into_owned());

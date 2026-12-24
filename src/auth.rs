@@ -114,7 +114,7 @@ fn to_latin1(obj: &Bound<'_, PyAny>) -> PyResult<String> {
     if let Ok(b) = obj.cast::<PyBytes>() {
         Ok(b.as_bytes().iter().map(|&c| c as char).collect())
     } else {
-        Ok(obj.str()?.to_str()?.to_owned())
+        Ok(obj.str()?.to_cow()?.into_owned())
     }
 }
 

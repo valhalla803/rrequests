@@ -153,7 +153,7 @@ fn merge_headers_from_py(
 
 fn header_token_to_str(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<String> {
     if let Ok(s) = obj.cast::<PyString>() {
-        return Ok(s.to_str()?.to_owned());
+        return Ok(s.to_cow()?.into_owned());
     }
     if let Ok(b) = obj.cast::<PyBytes>() {
         return Ok(b.as_bytes().iter().map(|&c| c as char).collect());
@@ -214,7 +214,7 @@ fn build_body_from_py(
         return Ok(RequestBody::Raw(ba.to_vec()));
     }
     if let Ok(s) = d.cast::<PyString>() {
-        return Ok(RequestBody::Raw(s.to_str()?.as_bytes().to_vec()));
+        return Ok(RequestBody::Raw(s.to_cow()?.as_bytes().to_vec()));
     }
     if d.hasattr("read")? {
         return Ok(RequestBody::Stream(Arc::new(Mutex::new(Some(
@@ -245,7 +245,7 @@ fn build_body_from_py(
         )))));
     }
 
-    Ok(RequestBody::Raw(d.str()?.to_str()?.as_bytes().to_vec()))
+    Ok(RequestBody::Raw(d.str()?.to_cow()?.as_bytes().to_vec()))
 }
 
 fn collect_form_pairs(
@@ -256,10 +256,10 @@ fn collect_form_pairs(
     if v.is_none() {
         return Ok(());
     }
-    let key = k.str()?.to_str()?.to_owned();
+    let key = k.str()?.to_cow()?.into_owned();
     if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() {
         let val = if let Ok(s) = v.cast::<PyString>() {
-            s.to_str()?.to_owned()
+            s.to_cow()?.into_owned()
         } else {
             String::from_utf8_lossy(v.cast::<PyBytes>()?.as_bytes()).into_owned()
         };
@@ -268,11 +268,11 @@ fn collect_form_pairs(
         for elem in iter {
             let elem = elem?;
             if !elem.is_none() {
-                out.push((key.clone(), elem.str()?.to_str()?.to_owned()));
+                out.push((key.clone(), elem.str()?.to_cow()?.into_owned()));
             }
         }
     } else {
-        out.push((key, v.str()?.to_str()?.to_owned()));
+        out.push((key, v.str()?.to_cow()?.into_owned()));
     }
     Ok(())
 }

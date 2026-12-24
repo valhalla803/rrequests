@@ -215,7 +215,7 @@ jobs:
       - name: Build Android wheel
         env:
           ANDROID_API_LEVEL: 24
-          PYO3_CROSS_PYTHON_VERSION: "3.10"
+          PYO3_CROSS_PYTHON_VERSION: "3.9"
           RUSTFLAGS: '-L /tmp/android_py -C link-arg=-Wl,--allow-shlib-undefined -C link-arg=-Wl,--no-as-needed -C link-arg=-lpython3 -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-Wl,-rpath,/data/data/com.termux/files/usr/lib'
         run: |
           NDK_BIN="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -241,7 +241,7 @@ jobs:
                   if info.filename.endswith(".dist-info/WHEEL"):
                       text = data.decode("utf-8")
                       lines = [
-                          f"Tag: cp310-abi3-{pydroid_tag}" if l.startswith("Tag:") else l
+                          f"Tag: cp39-abi3-{pydroid_tag}" if l.startswith("Tag:") else l
                           for l in text.splitlines()
                       ]
                       data = ("\n".join(lines) + "\n").encode("utf-8")

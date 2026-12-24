@@ -108,7 +108,7 @@ fn write_py_json(buf: &mut Vec<u8>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
         return Ok(());
     }
     if let Ok(s) = obj.cast::<PyString>() {
-        write_json_str(buf, s.to_str()?);
+        write_json_str(buf, &s.to_cow()?);
         return Ok(());
     }
     if obj.is_instance_of::<PyBool>() {
@@ -129,7 +129,7 @@ fn write_py_json(buf: &mut Vec<u8>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
             return Ok(());
         }
         let s = i.str()?;
-        buf.extend_from_slice(s.to_str()?.as_bytes());
+        buf.extend_from_slice(s.to_cow()?.as_bytes());
         return Ok(());
     }
     if let Ok(f) = obj.cast::<PyFloat>() {
@@ -162,7 +162,7 @@ fn write_py_json(buf: &mut Vec<u8>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
             }
             first = false;
             if let Ok(ks) = k.cast::<PyString>() {
-                write_json_str(buf, ks.to_str()?);
+                write_json_str(buf, &ks.to_cow()?);
             } else if k.is_none() {
                 buf.extend_from_slice(b"\"null\"");
             } else if k.is_instance_of::<PyBool>() {
@@ -173,7 +173,7 @@ fn write_py_json(buf: &mut Vec<u8>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
                 });
             } else if k.is_instance_of::<PyInt>() || k.is_instance_of::<PyFloat>() {
                 let s = k.str()?;
-                write_json_str(buf, s.to_str()?);
+                write_json_str(buf, &s.to_cow()?);
             } else {
                 return Err(PyTypeError::new_err(format!(
                     "keys must be str, int, float, bool or None, not {}",

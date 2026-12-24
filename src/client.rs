@@ -815,7 +815,7 @@ fn py_stream_to_body(source: Py<PyAny>) -> Body {
                 let bytes = if let Ok(b) = val.cast::<PyBytes>() {
                     b.as_bytes().to_vec()
                 } else if let Ok(s) = val.cast::<PyString>() {
-                    s.to_str()
+                    s.to_cow()
                         .map_err(|e| std::io::Error::other(e.to_string()))?
                         .as_bytes()
                         .to_vec()
@@ -894,7 +894,7 @@ fn extract_verify(obj: Option<&Bound<'_, PyAny>>) -> PyResult<VerifyMode> {
         });
     }
     if let Ok(s) = v.cast::<PyString>() {
-        return Ok(VerifyMode::CaBundle(s.to_str()?.to_owned()));
+        return Ok(VerifyMode::CaBundle(s.to_cow()?.into_owned()));
     }
     Err(pyo3::exceptions::PyTypeError::new_err(
         "verify must be a bool or a path to a CA bundle",
@@ -933,7 +933,7 @@ fn extract_cert(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<ClientCert>> 
         return Ok(None);
     }
     if let Ok(s) = v.cast::<PyString>() {
-        return Ok(Some(ClientCert::SinglePem(s.to_str()?.to_owned())));
+        return Ok(Some(ClientCert::SinglePem(s.to_cow()?.into_owned())));
     }
     if let Ok(tup) = v.cast::<PyTuple>() {
         if tup.len() == 2 {
