@@ -153,7 +153,10 @@ impl ResponseData {
 }
 
 pub enum SlotState {
-    Pending(watch::Receiver<Option<Result<Arc<ResponseData>, CoreError>>>),
+    Pending {
+        rx: watch::Receiver<Option<Result<Arc<ResponseData>, CoreError>>>,
+        abort: tokio::task::AbortHandle,
+    },
     Ready(Result<Arc<ResponseData>, CoreError>),
 }
 
@@ -170,9 +173,10 @@ impl ResponseSlot {
 
     pub fn pending(
         rx: watch::Receiver<Option<Result<Arc<ResponseData>, CoreError>>>,
+        abort: tokio::task::AbortHandle,
     ) -> Arc<Self> {
         Arc::new(Self {
-            state: RwLock::new(SlotState::Pending(rx)),
+            state: RwLock::new(SlotState::Pending { rx, abort }),
         })
     }
 
@@ -180,7 +184,16 @@ impl ResponseSlot {
         let guard = self.state.read().expect("response slot lock poisoned");
         match &*guard {
             SlotState::Ready(_) => true,
-            SlotState::Pending(rx) => rx.borrow().is_some(),
+            SlotState::Pending { rx, .. } => rx.borrow().is_some(),
+        }
+    }
+
+    pub fn abort_if_pending(&self) {
+        let guard = self.state.read().expect("response slot lock poisoned");
+        if let SlotState::Pending { rx, abort } = &*guard
+            && rx.borrow().is_none()
+        {
+            abort.abort();
         }
     }
 
@@ -189,7 +202,7 @@ impl ResponseSlot {
             let guard = self.state.read().expect("response slot lock poisoned");
             match &*guard {
                 SlotState::Ready(res) => return res.clone(),
-                SlotState::Pending(rx) => {
+                SlotState::Pending { rx, .. } => {
                     let cached = rx.borrow().clone();
                     if let Some(res) = cached {
                         drop(guard);
@@ -207,7 +220,7 @@ impl ResponseSlot {
                 .clone()
                 .expect("watch predicate guaranteed Some"),
             Err(_) => Err(CoreError::Request(
-                "Background HTTP task cancelled unexpectedly".to_owned(),
+                "Background HTTP task cancelled".to_owned(),
             )),
         };
 
@@ -443,6 +456,7 @@ impl NativeResponse {
 
     pub fn close(&self, py: Python<'_>) -> PyResult<()> {
         if !self.slot.is_ready() {
+            self.slot.abort_if_pending();
             return Ok(());
         }
         if let Ok(data) = self.resolve_data(py) {
@@ -472,7 +486,17 @@ pub fn wait_responses(
     timeout: Option<f64>,
 ) -> PyResult<()> {
     let slots: Vec<Arc<ResponseSlot>> = responses.iter().map(|r| r.slot()).collect();
-    let timeout_dur = timeout.map(Duration::from_secs_f64);
+    let timeout_dur = match timeout {
+        Some(secs) => {
+            if !secs.is_finite() || secs < 0.0 {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "timeout must be a non-negative finite number",
+                ));
+            }
+            Some(Duration::from_secs_f64(secs))
+        }
+        None => None,
+    };
 
     let outcome: Result<(), CoreError> = py.detach(move || {
         runtime().block_on(async move {

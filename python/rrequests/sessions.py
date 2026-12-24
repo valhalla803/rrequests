@@ -46,11 +46,19 @@ def merge_hooks(
     session_hooks: dict[str, Any] | None,
     dict_class: type[Any] = OrderedDict,
 ) -> dict[str, Any]:
-    if session_hooks is None or session_hooks.get("response") == []:
+    if session_hooks is None or not any(session_hooks.values()):
         return request_hooks or {}
-    if request_hooks is None or request_hooks.get("response") == []:
+    if request_hooks is None or not any(request_hooks.values()):
         return session_hooks
-    return merge_setting(request_hooks, session_hooks, dict_class)
+
+    merged: dict[str, list[Any]] = dict_class()
+    for key in set(session_hooks) | set(request_hooks):
+        s_val = session_hooks.get(key) or []
+        r_val = request_hooks.get(key) or []
+        s_list = [s_val] if callable(s_val) else list(s_val)
+        r_list = [r_val] if callable(r_val) else list(r_val)
+        merged[key] = s_list + r_list
+    return merged
 
 
 def _split_timeout(
@@ -265,8 +273,34 @@ class Session:
                     f"Exceeded {self.max_redirects} redirects.", response=current
                 )
             nxt = current.next
-            if nxt is None:
+            if nxt is None or nxt.url is None:
                 break
+
+            cur_parts = urlparse(current.url)
+            nxt_parts = urlparse(nxt.url)
+            same_origin = (
+                cur_parts.scheme == nxt_parts.scheme
+                and cur_parts.hostname == nxt_parts.hostname
+                and cur_parts.port == nxt_parts.port
+            )
+            if not same_origin:
+                nxt.headers.pop("Authorization", None)
+                nxt.headers.pop("Cookie", None)
+
+            if (current.status_code == 303 and nxt.method != "HEAD") or (
+                current.status_code in (301, 302) and nxt.method == "POST"
+            ):
+                nxt.method = "GET"
+                nxt.body = None
+                nxt._native_body_bytes = None
+                nxt._native_form_fields = None
+                nxt._native_stream_body = None
+                nxt.headers.pop("Content-Length", None)
+                nxt.headers.pop("Content-Type", None)
+
+            nxt.headers.pop("Cookie", None)
+            nxt.prepare_cookies(self.cookies)
+
             hist.append(current)
             if yield_requests:
                 yield nxt

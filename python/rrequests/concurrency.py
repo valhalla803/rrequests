@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
+import os
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
@@ -15,6 +18,7 @@ _T = TypeVar("_T")
 _R = TypeVar("_R")
 
 _bg_executor: ThreadPoolExecutor | None = None
+_bg_lock = threading.Lock()
 
 
 def _has_running_loop() -> bool:
@@ -25,20 +29,25 @@ def _has_running_loop() -> bool:
         return False
 
 
+def _shutdown_executor() -> None:
+    global _bg_executor
+    with _bg_lock:
+        if _bg_executor is not None:
+            _bg_executor.shutdown(wait=False, cancel_futures=True)
+            _bg_executor = None
+
+
 def _get_executor() -> ThreadPoolExecutor:
     global _bg_executor
     if _bg_executor is None:
-        _bg_executor = ThreadPoolExecutor(
-            max_workers=min(32, (os_cpu_count() or 4) * 4),
-            thread_name_prefix="rrequests-bg",
-        )
+        with _bg_lock:
+            if _bg_executor is None:
+                _bg_executor = ThreadPoolExecutor(
+                    max_workers=min(32, (os.cpu_count() or 4) * 4),
+                    thread_name_prefix="rrequests-bg",
+                )
+                atexit.register(_shutdown_executor)
     return _bg_executor
-
-
-def os_cpu_count() -> int | None:
-    import os
-
-    return os.cpu_count()
 
 
 def sleep(seconds: float) -> Any:

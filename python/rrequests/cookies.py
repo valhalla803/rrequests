@@ -279,6 +279,18 @@ def apply_set_cookie_headers(
                     expires = int(time.time()) + age
                 except ValueError:
                     pass
+            elif morsel["expires"]:
+                from email.utils import parsedate_to_datetime
+
+                try:
+                    dt = parsedate_to_datetime(morsel["expires"])
+                    ts = int(dt.timestamp())
+                    if ts <= int(time.time()):
+                        remove_cookie_by_name(jar, name, domain=domain, path=path)
+                        continue
+                    expires = ts
+                except Exception:
+                    pass
             jar.set_cookie(
                 create_cookie(
                     name=name,

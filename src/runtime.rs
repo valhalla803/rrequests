@@ -1,6 +1,6 @@
 use std::future::Future;
-use std::sync::{Arc, OnceLock, RwLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -40,9 +40,27 @@ pub fn set_max_concurrency(limit: usize) -> PyResult<()> {
         return Err(PyValueError::new_err("max_concurrency must be at least 1"));
     }
     MAX_CONCURRENCY.store(limit, Ordering::Relaxed);
-    let lock = SEMAPHORE
-        .get_or_init(|| RwLock::new(Arc::new(Semaphore::new(limit))));
+    let lock = SEMAPHORE.get_or_init(|| RwLock::new(Arc::new(Semaphore::new(limit))));
     *lock.write().expect("semaphore lock poisoned") = Arc::new(Semaphore::new(limit));
+    Ok(())
+}
+
+/// Safe callback scheduled on the event loop thread so concurrent cancellation never
+/// triggers `asyncio.InvalidStateError`.
+#[pyfunction]
+pub fn _resolve_py_future(
+    future: &Bound<'_, PyAny>,
+    is_error: bool,
+    payload: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    if future.call_method0("done")?.is_truthy()? {
+        return Ok(());
+    }
+    if is_error {
+        let _ = future.call_method1("set_exception", (payload,));
+    } else {
+        let _ = future.call_method1("set_result", (payload,));
+    }
     Ok(())
 }
 
@@ -62,15 +80,18 @@ where
         PyRuntimeError::new_err("no running asyncio event loop; use inside an async function")
     })?;
     let py_future = event_loop.call_method0("create_future")?;
+    let resolver = py.import("rrequests._core")?.getattr("_resolve_py_future")?;
 
     let loop_handle = event_loop.unbind();
     let fut_handle = py_future.clone().unbind();
+    let resolver_handle = resolver.unbind();
 
     runtime().spawn(async move {
         let outcome = fut.await;
         Python::attach(|py| {
             let loop_obj = loop_handle.bind(py);
             let future_obj = fut_handle.bind(py);
+            let resolver_fn = resolver_handle.bind(py);
 
             if let Ok(done) = future_obj.call_method0("done")
                 && done.is_truthy().unwrap_or(false)
@@ -78,37 +99,21 @@ where
                 return;
             }
 
-            match outcome {
+            let (is_err, payload) = match outcome {
                 Ok(val) => match convert(py, val) {
-                    Ok(py_val) => {
-                        if let Ok(set_result) = future_obj.getattr("set_result") {
-                            let _ = loop_obj.call_method1(
-                                "call_soon_threadsafe",
-                                (set_result, py_val),
-                            );
-                        }
-                    }
-                    Err(py_err) => {
-                        if let Ok(set_exc) = future_obj.getattr("set_exception") {
-                            let exc_val = py_err.into_value(py);
-                            let _ = loop_obj.call_method1(
-                                "call_soon_threadsafe",
-                                (set_exc, exc_val),
-                            );
-                        }
-                    }
+                    Ok(py_val) => (false, py_val),
+                    Err(py_err) => (true, py_err.into_value(py).into_any()),
                 },
                 Err(core_err) => {
                     let py_err = core_err.into_py_err(py);
-                    if let Ok(set_exc) = future_obj.getattr("set_exception") {
-                        let exc_val = py_err.into_value(py);
-                        let _ = loop_obj.call_method1(
-                            "call_soon_threadsafe",
-                            (set_exc, exc_val),
-                        );
-                    }
+                    (true, py_err.into_value(py).into_any())
                 }
-            }
+            };
+
+            let _ = loop_obj.call_method1(
+                "call_soon_threadsafe",
+                (resolver_fn, future_obj, is_err, payload),
+            );
         });
     });
 

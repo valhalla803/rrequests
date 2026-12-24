@@ -28,6 +28,7 @@ from .utils import (
     parse_header_links,
     requote_uri,
     to_key_val_list,
+    urldefragauth,
 )
 
 if TYPE_CHECKING:
@@ -380,11 +381,11 @@ class PreparedRequest(RequestHooksMixin):
         self.body = None
 
         if not data and json is not None:
-            self._native_json_obj = json
-            self._has_native_json = True
+            encoded = _core.json_dumps(json)
             if "content-type" not in self.headers:
                 self.headers["Content-Type"] = "application/json"
-            self.body = _stdlib_json.dumps(json).encode("utf-8")
+            self.body = encoded
+            self._native_body_bytes = encoded
             return
 
         if files:
@@ -434,10 +435,13 @@ class PreparedRequest(RequestHooksMixin):
             self._native_body_bytes = raw
 
     def prepare_auth(self, auth: Any, url: str | None = "") -> None:
-        if auth is None:
-            target = self.url or url or ""
-            url_auth = get_auth_from_url(target)
-            auth = url_auth if any(url_auth) else None
+        target = self.url or url or ""
+        url_auth = get_auth_from_url(target)
+        if any(url_auth):
+            if auth is None:
+                auth = url_auth
+            if self.url:
+                self.url = urldefragauth(self.url)
         if auth is None:
             return
         if isinstance(auth, tuple) and len(auth) == 2:
@@ -614,11 +618,13 @@ class Response:
                         owner = getattr(hook, "__self__", None)
                         async_fn = getattr(owner, "handle_401_async", None)
                         if async_fn is not None and getattr(hook, "__name__", "") == "handle_401":
-                            await async_fn(self, **self._send_kwargs)
+                            res = await async_fn(self, **self._send_kwargs)
                         else:
                             res = hook(self, **self._send_kwargs)
                             if hasattr(res, "__await__"):
-                                await res
+                                res = await res
+                        if isinstance(res, Response) and res is not self:
+                            self._adopt(res)
             return self
 
         return _await_self().__await__()
@@ -782,10 +788,7 @@ class Response:
             except ValueError as e:
                 raise JSONDecodeError(str(e), self.text, 0) from e
         if self._content_cache is not None:
-            try:
-                return _stdlib_json.loads(self._content_cache)
-            except ValueError as e:
-                raise JSONDecodeError(str(e), self.text, 0) from e
+            return _core.json_loads(self._content_cache)
         if self._native is None:
             raise JSONDecodeError("Empty response", "", 0)
         return self._native.json()

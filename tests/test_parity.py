@@ -198,3 +198,74 @@ def test_resolve_redirects_and_compat_modules(http_server: str) -> None:
     info = rrequests.help.info()
     assert info["rrequests"]["version"] == rrequests.__version__
     assert rrequests.packages is not None
+
+
+def test_audit_regression_fixes(http_server: str) -> None:
+    # 1. Negative / NaN timeout raises ValueError instead of Rust panic
+    with pytest.raises(ValueError):
+        rrequests.get(f"{http_server}/get", timeout=-1.0)
+    with pytest.raises(ValueError):
+        rrequests.get(f"{http_server}/get", timeout=float("nan"))
+
+    # 2. Invalid verify / cert types raise TypeError / ValueError
+    with pytest.raises(TypeError):
+        rrequests.get(f"{http_server}/get", verify=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        rrequests.get(f"{http_server}/get", cert=("a.pem", "b.pem", "c.pem"))  # type: ignore[arg-type]
+
+    # 3. Session + Request hooks are merged rather than overwritten
+    order: list[str] = []
+    with rrequests.Session() as s:
+        s.hooks["response"].append(lambda r, **kw: order.append("session"))
+        r = s.get(
+            f"{http_server}/get",
+            hooks={"response": [lambda r, **kw: order.append("request")]},
+        )
+        assert r.status_code == 200
+        assert order == ["session", "request"]
+
+    # 4. Pending auto_async response close() aborts in-flight task cleanly
+    with rrequests.auto_async_mode():
+        pending = rrequests.get(f"{http_server}/delay/5.0")
+        assert not pending.is_ready
+        pending.close()
+
+    # 5. Embedded URL credentials are stripped from wire URL
+    parsed = urlparse(http_server)
+    r_auth = rrequests.get(
+        f"http://alice:secret@{parsed.hostname}:{parsed.port}/basic-auth/alice/secret"
+    )
+    assert r_auth.status_code == 200
+    assert "alice:secret@" not in r_auth.url
+
+    # 6. Multi-cert CA bundle loads cleanly without failing on multiple PEM blocks
+    ca_path = rrequests.certs.where()
+    if ca_path:
+        r_ca = rrequests.get(f"{http_server}/get", verify=ca_path)
+        assert r_ca.status_code == 200
+
+    # 7. Cookie Expires HTTP-date in the past removes the cookie
+    from rrequests.cookies import RequestsCookieJar, apply_set_cookie_headers
+
+    jar = RequestsCookieJar()
+    apply_set_cookie_headers(jar, ["tok=alive; Path=/"], http_server)
+    assert jar["tok"] == "alive"
+    apply_set_cookie_headers(
+        jar, ["tok=dead; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/"], http_server
+    )
+    assert "tok" not in jar
+
+
+@pytest.mark.asyncio
+async def test_asyncio_cancellation_is_race_free(http_server: str) -> None:
+    async with rrequests.AsyncSession() as s:
+        async def fetch() -> rrequests.Response:
+            return await s.get(f"{http_server}/delay/2.0")
+
+        t = asyncio.create_task(fetch())
+        await asyncio.sleep(0.05)
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+        await asyncio.sleep(0.05)
+

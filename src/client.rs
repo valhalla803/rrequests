@@ -30,7 +30,7 @@ struct ClientKey {
     verify: VerifyMode,
     proxies: ProxyConfig,
     cert: Option<ClientCert>,
-    connect_timeout_ms: Option<u64>,
+    connect_timeout_us: Option<u64>,
 }
 
 #[pyclass(name = "NativeClient")]
@@ -47,7 +47,7 @@ impl NativeClient {
             verify: VerifyMode::Default,
             proxies: ProxyConfig::default(),
             cert: None,
-            connect_timeout_ms: None,
+            connect_timeout_us: None,
         })
         .map_err(|e| e.into_py_err(py))?;
 
@@ -122,14 +122,14 @@ impl NativeClient {
         let client_cert = extract_cert(cert)?;
         let retry = extract_retry_policy(retry_policy)?;
 
-        let connect_dur = connect_timeout.map(Duration::from_secs_f64);
-        let read_dur = read_timeout.map(Duration::from_secs_f64);
+        let connect_dur = validate_opt_timeout(connect_timeout)?;
+        let read_dur = validate_opt_timeout(read_timeout)?;
 
         let key = ClientKey {
             verify: verify_mode,
             proxies: proxy_cfg,
             cert: client_cert,
-            connect_timeout_ms: connect_dur.map(|d| d.as_millis() as u64),
+            connect_timeout_us: connect_dur.map(|d| d.as_micros().min(u64::MAX as u128) as u64),
         };
 
         let client = self
@@ -150,11 +150,14 @@ impl NativeClient {
 
         if auto_async {
             let (tx, rx) = watch::channel(None);
-            runtime().spawn(async move {
+            let handle = runtime().spawn(async move {
                 let res = execute_request(client, spec).await;
                 let _ = tx.send(Some(res));
             });
-            return Ok(NativeResponse::from_slot(ResponseSlot::pending(rx)));
+            return Ok(NativeResponse::from_slot(ResponseSlot::pending(
+                rx,
+                handle.abort_handle(),
+            )));
         }
 
         let res = py.detach(move || runtime().block_on(execute_request(client, spec)));
@@ -174,7 +177,7 @@ impl NativeClient {
         if key.verify == VerifyMode::Default
             && key.proxies.is_empty()
             && key.cert.is_none()
-            && key.connect_timeout_ms.is_none()
+            && key.connect_timeout_us.is_none()
         {
             return Ok(self.default_client.clone());
         }
@@ -203,8 +206,8 @@ fn build_client(key: &ClientKey) -> Result<Client, CoreError> {
         .tcp_nodelay(true)
         .pool_max_idle_per_host(64);
 
-    if let Some(ms) = key.connect_timeout_ms {
-        builder = builder.connect_timeout(Duration::from_millis(ms));
+    if let Some(us) = key.connect_timeout_us {
+        builder = builder.connect_timeout(Duration::from_micros(us));
     }
 
     match &key.verify {
@@ -215,9 +218,11 @@ fn build_client(key: &ClientKey) -> Result<Client, CoreError> {
         VerifyMode::CaBundle(path) => {
             let pem = fs::read(path)
                 .map_err(|e| CoreError::Ssl(format!("Failed to read CA bundle '{path}': {e}")))?;
-            let cert = Certificate::from_pem(&pem)
+            let certs = Certificate::from_pem_bundle(&pem)
                 .map_err(|e| CoreError::Ssl(format!("Invalid CA bundle '{path}': {e}")))?;
-            builder = builder.add_root_certificate(cert);
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
         }
     }
 
@@ -387,10 +392,18 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
         .map_err(|_| CoreError::Request("Concurrency semaphore closed".to_owned()))?;
 
     let mut history: Vec<Arc<ResponseData>> = Vec::new();
-    let mut hop_cookies: Vec<(String, String)> = Vec::new();
+    let mut hop_cookies: Vec<(String, String, String)> = Vec::new();
 
     for hop in 0..=spec.max_redirects {
-        let (resp, elapsed_secs) = send_with_retries(&client, &spec, &hop_cookies).await?;
+        let hop_started = Instant::now();
+        let current_origin = url_origin(&spec.url);
+        let applicable_cookies: Vec<(String, String)> = hop_cookies
+            .iter()
+            .filter(|(origin, _, _)| origin == &current_origin)
+            .map(|(_, k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        let (resp, _send_elapsed) = send_with_retries(&client, &spec, &applicable_cookies).await?;
 
         let status = resp.status();
         let status_code = status.as_u16();
@@ -403,8 +416,8 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
             let val_str = String::from_utf8_lossy(value.as_bytes()).into_owned();
             if name == SET_COOKIE {
                 if let Some((k, v)) = parse_simple_cookie_pair(&val_str) {
-                    hop_cookies.retain(|(ek, _)| ek != &k);
-                    hop_cookies.push((k, v));
+                    hop_cookies.retain(|(orig, ek, _)| !(orig == &current_origin && ek == &k));
+                    hop_cookies.push((current_origin.clone(), k, v));
                 }
                 set_cookies.push(val_str.clone());
             }
@@ -441,7 +454,7 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
                 url: final_url,
                 headers,
                 set_cookies,
-                elapsed_secs,
+                elapsed_secs: hop_started.elapsed().as_secs_f64(),
                 history: history.clone(),
                 body: AsyncMutex::new(BodyState::Buffered(body_bytes)),
             });
@@ -453,13 +466,13 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
                 .join(&loc)
                 .map_err(|e| CoreError::InvalidUrl(format!("Invalid redirect Location '{loc}': {e}")))?;
 
-            let same_origin = spec.url.scheme() == next_url.scheme()
-                && spec.url.host_str() == next_url.host_str()
-                && spec.url.port_or_known_default() == next_url.port_or_known_default();
+            let same_origin = url_origin(&spec.url) == url_origin(&next_url);
 
             if !same_origin {
-                spec.headers
-                    .retain(|(k, _)| !k.eq_ignore_ascii_case(AUTHORIZATION.as_str()));
+                spec.headers.retain(|(k, _)| {
+                    !k.eq_ignore_ascii_case(AUTHORIZATION.as_str())
+                        && !k.eq_ignore_ascii_case(COOKIE.as_str())
+                });
             }
 
             let should_switch_to_get = (status_code == 303 && spec.method != Method::HEAD)
@@ -501,7 +514,7 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
             url: final_url,
             headers,
             set_cookies,
-            elapsed_secs,
+            elapsed_secs: hop_started.elapsed().as_secs_f64(),
             history,
             body: AsyncMutex::new(body_state),
         }));
@@ -511,6 +524,15 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
         "Exceeded {} redirects.",
         spec.max_redirects
     )))
+}
+
+fn url_origin(url: &url::Url) -> String {
+    format!(
+        "{}://{}:{:?}",
+        url.scheme(),
+        url.host_str().unwrap_or(""),
+        url.port_or_known_default()
+    )
 }
 
 fn build_reqwest_request(
@@ -535,19 +557,23 @@ fn build_reqwest_request(
     }
 
     if !hop_cookies.is_empty() {
-        let mut combined = header_map
-            .get(COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_owned())
-            .unwrap_or_default();
-        for (k, v) in hop_cookies {
-            if !combined.is_empty() {
-                combined.push_str("; ");
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        if let Some(existing) = header_map.get(COOKIE).and_then(|v| v.to_str().ok()) {
+            for part in existing.split(';') {
+                if let Some((k, v)) = part.trim().split_once('=') {
+                    pairs.push((k.trim().to_owned(), v.trim().to_owned()));
+                }
             }
-            combined.push_str(k);
-            combined.push('=');
-            combined.push_str(v);
         }
+        for (k, v) in hop_cookies {
+            pairs.retain(|(ek, _)| ek != k);
+            pairs.push((k.clone(), v.clone()));
+        }
+        let combined: String = pairs
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
         if let Ok(hv) = HeaderValue::from_str(&combined) {
             header_map.insert(COOKIE, hv);
         }
@@ -734,6 +760,20 @@ fn parse_simple_cookie_pair(header: &str) -> Option<(String, String)> {
     Some((k.trim().to_owned(), v.trim().to_owned()))
 }
 
+fn validate_opt_timeout(timeout: Option<f64>) -> PyResult<Option<Duration>> {
+    match timeout {
+        None => Ok(None),
+        Some(secs) => {
+            if !secs.is_finite() || secs < 0.0 {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "timeout must be a non-negative finite number",
+                ));
+            }
+            Ok(Some(Duration::from_secs_f64(secs)))
+        }
+    }
+}
+
 fn extract_verify(obj: Option<&Bound<'_, PyAny>>) -> PyResult<VerifyMode> {
     let Some(v) = obj else {
         return Ok(VerifyMode::Default);
@@ -751,7 +791,9 @@ fn extract_verify(obj: Option<&Bound<'_, PyAny>>) -> PyResult<VerifyMode> {
     if let Ok(s) = v.cast::<PyString>() {
         return Ok(VerifyMode::CaBundle(s.to_str()?.to_owned()));
     }
-    Ok(VerifyMode::Default)
+    Err(pyo3::exceptions::PyTypeError::new_err(
+        "verify must be a bool or a path to a CA bundle",
+    ))
 }
 
 fn extract_proxies(dict: Option<&Bound<'_, PyDict>>) -> PyResult<ProxyConfig> {
@@ -788,14 +830,19 @@ fn extract_cert(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<ClientCert>> 
     if let Ok(s) = v.cast::<PyString>() {
         return Ok(Some(ClientCert::SinglePem(s.to_str()?.to_owned())));
     }
-    if let Ok(tup) = v.cast::<PyTuple>()
-        && tup.len() == 2
-    {
-        let cert_p: String = tup.get_item(0)?.extract()?;
-        let key_p: String = tup.get_item(1)?.extract()?;
-        return Ok(Some(ClientCert::CertAndKey(cert_p, key_p)));
+    if let Ok(tup) = v.cast::<PyTuple>() {
+        if tup.len() == 2 {
+            let cert_p: String = tup.get_item(0)?.extract()?;
+            let key_p: String = tup.get_item(1)?.extract()?;
+            return Ok(Some(ClientCert::CertAndKey(cert_p, key_p)));
+        }
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "cert tuple must contain exactly (cert_path, key_path)",
+        ));
     }
-    Ok(None)
+    Err(pyo3::exceptions::PyTypeError::new_err(
+        "cert must be a PEM file path or a (cert_path, key_path) tuple",
+    ))
 }
 
 fn extract_retry_policy(dict: Option<&Bound<'_, PyDict>>) -> PyResult<Option<RetryPolicy>> {
