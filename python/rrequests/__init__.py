@@ -7,7 +7,6 @@ and explicit `async`/`await` via `AsyncSession` or `aget`/`apost`/...
 
 from __future__ import annotations
 
-import ctypes
 import logging
 import os
 import sys
@@ -15,48 +14,46 @@ import sysconfig
 from logging import NullHandler
 
 
-def _preload_android_libpython() -> None:
-    """Promotes the active libpython shared library to RTLD_GLOBAL on Android/Termux.
-
-    Android's Bionic linker requires extension modules without a hardcoded versioned
-    DT_NEEDED libpython entry to find Python C-API symbols in the global namespace.
-    """
-    is_android = (
-        sys.platform == "android"
-        or hasattr(sys, "getandroidapilevel")
-        or "ANDROID_ROOT" in os.environ
-        or "TERMUX_VERSION" in os.environ
-    )
+def _ensure_android_libpython() -> None:
+    """Ensures Android/Termux's Bionic linker resolves `libpython3.so` via `$ORIGIN`."""
+    prefix = os.environ.get("PREFIX", "")
+    is_termux = bool(os.environ.get("TERMUX_VERSION")) or "com.termux" in prefix
+    is_android = sys.platform == "android" or is_termux or hasattr(sys, "getandroidapilevel")
     if not is_android:
         return
 
-    ver = f"{sys.version_info.major}.{sys.version_info.minor}"
-    ldlib = sysconfig.get_config_var("LDLIBRARY")
+    ldlibrary = sysconfig.get_config_var("LDLIBRARY")
     libdir = sysconfig.get_config_var("LIBDIR")
+    ver = f"libpython{sys.version_info.major}.{sys.version_info.minor}.so"
 
     candidates: list[str] = []
-    if ldlib:
-        candidates.append(ldlib)
+    if ldlibrary:
         if libdir:
-            candidates.append(os.path.join(libdir, ldlib))
-    candidates.extend([f"libpython{ver}.so", f"libpython{ver}.so.1.0"])
+            candidates.append(os.path.join(libdir, ldlibrary))
+        if prefix:
+            candidates.append(os.path.join(prefix, "lib", ldlibrary))
+    if prefix:
+        candidates.append(os.path.join(prefix, "lib", ver))
     if libdir:
-        candidates.extend(
-            [
-                os.path.join(libdir, f"libpython{ver}.so"),
-                os.path.join(libdir, f"libpython{ver}.so.1.0"),
-            ]
-        )
+        candidates.append(os.path.join(libdir, ver))
 
-    for lib in candidates:
-        try:
-            ctypes.CDLL(lib, mode=ctypes.RTLD_GLOBAL)
-            return
-        except OSError:
-            continue
+    target = next((p for p in candidates if os.path.isfile(p)), None)
+    if not target:
+        return
+
+    pkg_link = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libpython3.so")
+    try:
+        if os.path.islink(pkg_link):
+            if os.readlink(pkg_link) != target:
+                os.unlink(pkg_link)
+                os.symlink(target, pkg_link)
+        elif not os.path.exists(pkg_link):
+            os.symlink(target, pkg_link)
+    except OSError:
+        pass
 
 
-_preload_android_libpython()
+_ensure_android_libpython()
 
 from . import (
     adapters,
