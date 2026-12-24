@@ -15,27 +15,42 @@ from logging import NullHandler
 
 
 def _ensure_android_libpython() -> None:
-    """Ensures Android/Termux's Bionic linker resolves `libpython3.so` via `$ORIGIN`."""
+    """Ensures Android/Termux/Pydroid 3 Bionic linker resolves `libpython3.so` via `$ORIGIN`."""
     prefix = os.environ.get("PREFIX", "")
+    sys_prefix = sys.prefix or ""
     is_termux = bool(os.environ.get("TERMUX_VERSION")) or "com.termux" in prefix
-    is_android = sys.platform == "android" or is_termux or hasattr(sys, "getandroidapilevel")
+    is_android = (
+        sys.platform == "android"
+        or is_termux
+        or hasattr(sys, "getandroidapilevel")
+        or "ANDROID_ROOT" in os.environ
+        or "ANDROID_DATA" in os.environ
+        or "android" in sys_prefix.lower()
+        or "pydroid" in sys_prefix.lower()
+    )
     if not is_android:
         return
 
     ldlibrary = sysconfig.get_config_var("LDLIBRARY")
     libdir = sysconfig.get_config_var("LIBDIR")
     ver = f"libpython{sys.version_info.major}.{sys.version_info.minor}.so"
+    exe_lib = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(sys.executable))), "lib"
+    )
 
-    candidates: list[str] = []
-    if ldlibrary:
-        if libdir:
-            candidates.append(os.path.join(libdir, ldlibrary))
-        if prefix:
-            candidates.append(os.path.join(prefix, "lib", ldlibrary))
-    if prefix:
-        candidates.append(os.path.join(prefix, "lib", ver))
-    if libdir:
-        candidates.append(os.path.join(libdir, ver))
+    search_dirs: list[str] = []
+    for d in (
+        os.path.join(sys_prefix, "lib") if sys_prefix else "",
+        os.path.join(sys.base_prefix, "lib") if getattr(sys, "base_prefix", "") else "",
+        exe_lib,
+        os.path.join(prefix, "lib") if prefix else "",
+        libdir or "",
+    ):
+        if d and d not in search_dirs:
+            search_dirs.append(d)
+
+    names = [n for n in (ldlibrary, ver) if n]
+    candidates = [os.path.join(d, n) for d in search_dirs for n in names]
 
     target = next((p for p in candidates if os.path.isfile(p)), None)
     if not target:
