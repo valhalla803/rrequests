@@ -53,11 +53,4 @@ jobs:
             exit 0
           fi
           shopt -s nullglob
-          pypi_files=(dist/*.tar.gz)
-          for whl in dist/*.whl; do
-            case "$whl" in
-              *-linux_aarch64.whl|*-linux_armv7l.whl) continue ;;
-              *) pypi_files+=("$whl") ;;
-            esac
-          done
-          uv publish "${pypi_files[@]}"
+          uv publish dist/*.tar.gz dist/*.whl
