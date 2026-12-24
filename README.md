@@ -4,11 +4,12 @@ A drop-in replacement for Python's `requests` library rewritten in Rust (`tokio`
 
 ## Features
 
-- **Drop-in `requests` API**: `get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `request`, `Session`, `Request`, `PreparedRequest`, `Response`, `codes`, `auth`, `cookies`, `exceptions`, `structures`, `hooks`, `adapters`, and `utils`.
+- **Drop-in `requests` API**: `get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `request`, `Session`, `Request`, `PreparedRequest`, `Response`, `Response.raw`, `codes`, `auth` (Basic, Proxy, sync & async Digest, `.netrc`, URL credentials), `cookies`, `exceptions`, `structures`, `hooks`, `adapters`, `certs`, `help`, `utils`, and `pickle` support.
+- **Rust-side retries & backoff**: `HTTPAdapter(max_retries=...)` supports integers, `rrequests.Retry`, and `urllib3.util.retry.Retry` with `Retry-After` and exponential backoff executed non-blockingly on Tokio.
 - **Transparent `auto_async = True`**: Flip a single flag and existing synchronous `requests` code runs concurrently on Rust's multi-threaded Tokio runtime without rewriting functions to `async def`.
 - **Manual `async`/`await`**: Use `AsyncSession`, `aget`/`apost`/... or `await rrequests.get(...)` directly inside `asyncio` coroutines without ever blocking the event loop.
-- **Non-blocking `sleep` & GIL release**: All network I/O, JSON decoding, decompression, and `rrequests.sleep()` release the Python GIL in sync mode and yield to the `asyncio` event loop in async mode.
-- **Pure Rust TLS & HTTP/2**: Built on `reqwest` + `rustls` (zero OpenSSL dependency), connection pooling, gzip/brotli/deflate decompression, multipart uploads, streaming, and proxy support.
+- **Non-blocking `sleep` & GIL release**: All network I/O, JSON decoding, decompression, `chardetng` charset detection, and `rrequests.sleep()` release the Python GIL in sync mode and yield to the `asyncio` event loop in async mode.
+- **Pure Rust TLS, HTTP/2 & Streaming**: Built on `reqwest` + `rustls` (zero OpenSSL dependency), connection pooling, gzip/brotli/deflate decompression, multipart uploads, backpressured chunked streaming uploads (`data=generator()`), streaming downloads (`iter_content` / `aiter_content` / `r.raw`), and per-host proxy rules.
 
 ## Installation
 
