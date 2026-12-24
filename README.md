@@ -49,18 +49,18 @@ Measured locally via `python benchmarks/bench.py` (`Linux x86_64`, `Python 3.12.
 
 | Workload | `requests.Session` | `rrequests` | Speedup |
 | :--- | ---: | ---: | ---: |
-| 500 sequential JSON GET (sync) | 617.9 ms (809 req/s) | **492.2 ms (1,016 req/s)** | **1.26x faster** |
-| 300 burst JSON GET (`auto_async=True`) | 398.5 ms (753 req/s) | **234.8 ms (1,278 req/s)** | **1.70x faster** |
-| 300 burst JSON GET (`AsyncSession`) | 398.5 ms (753 req/s) | **339.3 ms (884 req/s)** | **1.17x faster** |
-| 100 large JSON POST + parse (~35 KB) | 286.0 ms | **281.5 ms** | **1.02x faster** |
+| 500 sequential JSON GET (sync) | 706.4 ms (708 req/s) | **300.3 ms (1,665 req/s)** | **2.35x faster** |
+| 300 burst JSON GET (`auto_async=True`) | 362.4 ms (828 req/s) | **151.7 ms (1,978 req/s)** | **2.39x faster** |
+| 300 burst JSON GET (`AsyncSession`) | 362.4 ms (828 req/s) | **288.4 ms (1,040 req/s)** | **1.26x faster** |
+| 100 large JSON POST + parse (~35 KB) | 318.8 ms | **237.4 ms** | **1.34x faster** |
 
 ### 2. Real-World I/O Latency (60 × 50 ms API Requests)
 
 | Client Mode | Total Time | Speedup |
 | :--- | ---: | ---: |
-| `requests.Session` (sync) | 3,168.8 ms | Baseline |
-| **`rrequests.Session(auto_async=True)`** (sync code, concurrent Rust) | **102.6 ms** | **30.9x faster** |
-| **`rrequests.AsyncSession`** (manual `async`/`await`) | **132.2 ms** | **24.0x faster** |
+| `requests.Session` (sync) | 3,156.2 ms | Baseline |
+| **`rrequests.Session(auto_async=True)`** (sync code, concurrent Rust) | **89.0 ms** | **35.4x faster** |
+| **`rrequests.AsyncSession`** (manual `async`/`await`) | **100.2 ms** | **31.5x faster** |
 
 > Run `python benchmarks/bench.py` after `maturin develop --release` to reproduce on your machine.
 
@@ -167,16 +167,21 @@ rrequests/
 ├── assets/logo.png           # Project emblem
 ├── src/                      # Native Rust PyO3 extension (rrequests._core)
 │   ├── client.rs             # Pooled reqwest/rustls HTTP/2 engine, redirects, retries, chunked uploads
+│   ├── fast_path.rs          # Single-call Rust request builder bypassing Python Request/PreparedRequest
 │   ├── response.rs           # NativeResponse (sync, auto_async watch slot, asyncio, chardetng, streaming)
+│   ├── structures.rs         # Native Rust CaseInsensitiveDict
+│   ├── cookies.rs            # Native RFC 6265 Set-Cookie parser & Cookie header matcher
+│   ├── auth.rs               # Native Basic & Digest (MD5/SHA-1/SHA-256/SHA-512) auth builders
+│   ├── utils.rs              # Native Link/Dict/List header parsers, URI requoting, CIDR & proxy matching
 │   ├── runtime.rs            # Multi-threaded Tokio runtime, concurrency semaphore, asyncio Future bridge
 │   ├── json.rs               # GIL-free Rust serde_json encoder/decoder
 │   ├── sleep.rs              # GIL-free sync sleep and non-blocking Tokio asyncio sleep
 │   ├── request.rs            # RequestSpec, URL validation, RetryPolicy
 │   └── errors.rs             # Exact mapping to rrequests.exceptions.*
-├── python/rrequests/         # Thin drop-in Python compatibility layer + type stubs
+├── python/rrequests/         # Thin drop-in Python compatibility facade + type stubs
 ├── tests/                    # Automated test suite (sync, auto_async, asyncio, parity, regressions)
 ├── benchmarks/bench.py       # Reproducible rrequests vs requests benchmark suite
-└── .github/workflows/ci.yml  # Automated test and multi-platform wheel builds
+└── .github/workflows/ci.yml  # Automated test and multi-platform 32/64-bit wheel builds
 ```
 
 ## Building from Source
