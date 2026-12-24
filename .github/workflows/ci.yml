@@ -217,12 +217,26 @@ jobs:
           RUSTFLAGS: '-C link-arg=-Wl,--allow-shlib-undefined -C link-arg=-Wl,--unresolved-symbols=ignore-in-object-files -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-Wl,-rpath,/data/data/com.termux/files/usr/lib'
         run: |
           NDK_BIN="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export ${{ matrix.platform.linker_env }}="${NDK_BIN}/${{ matrix.platform.clang }}"
-          export ${{ matrix.platform.cc_env }}="${NDK_BIN}/${{ matrix.platform.clang }}"
+          REAL_CLANG="${NDK_BIN}/${{ matrix.platform.clang }}"
+          cat > /tmp/android-linker.sh <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          args=()
+          for a in "\$@"; do
+            case "\$a" in
+              -lpython3|-Wl,--push-state,--no-as-needed|-Wl,--pop-state) continue ;;
+            esac
+            args+=("\$a")
+          done
+          exec "${REAL_CLANG}" "\${args[@]}"
+          EOF
+          chmod +x /tmp/android-linker.sh
+          export ${{ matrix.platform.linker_env }}="/tmp/android-linker.sh"
+          export ${{ matrix.platform.cc_env }}="${REAL_CLANG}"
           export ${{ matrix.platform.ar_env }}="${NDK_BIN}/llvm-ar"
           maturin build --release --target ${{ matrix.platform.target }} --out dist --compatibility off
           python3 -c "
-          import glob, zipfile, subprocess, tempfile, os
+          import glob, zipfile, subprocess, tempfile
           whl = glob.glob('dist/*.whl')[0]
           with tempfile.TemporaryDirectory() as d:
               with zipfile.ZipFile(whl) as z:
