@@ -2,53 +2,312 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+    tags:
+      - "v*"
   pull_request:
-    branches: [main]
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: 3
+  CARGO_PROFILE_RELEASE_STRIP: symbols
 
 jobs:
-  test:
-    name: Build & Test
+  lint:
+    name: Rust Clippy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
-
-      - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run cargo clippy
+        run: cargo clippy -- -D warnings
 
-      - name: Install test dependencies
-        run: pip install maturin pytest pytest-asyncio requests
-
-      - name: Build release extension
-        run: maturin develop --release
-
-      - name: Run test suite
-        run: pytest -v
-
-  wheels:
-    name: Build Wheels (${{ matrix.os }})
-    needs: test
-    runs-on: ${{ matrix.os }}
+  linux:
+    name: Linux (${{ matrix.platform.target }} / ${{ matrix.platform.bits }})
+    runs-on: ${{ matrix.platform.runner }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        platform:
+          - runner: ubuntu-22.04
+            target: x86_64
+            bits: 64-bit
+            manylinux: auto
+          - runner: ubuntu-22.04
+            target: i686
+            bits: 32-bit
+            manylinux: auto
+          - runner: ubuntu-22.04
+            target: aarch64
+            bits: 64-bit ARM
+            manylinux: 2_28
+          - runner: ubuntu-22.04
+            target: armv7
+            bits: 32-bit ARM
+            manylinux: 2_28
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Build wheel
+      - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
+          target: ${{ matrix.platform.target }}
           args: --release --out dist
-
-      - uses: actions/upload-artifact@v4
+          sccache: true
+          manylinux: ${{ matrix.platform.manylinux }}
+      - name: Upload wheels
+        uses: actions/upload-artifact@v4
         with:
-          name: wheels-${{ matrix.os }}
+          name: wheels-linux-${{ matrix.platform.target }}
           path: dist
+
+  musllinux:
+    name: musllinux (${{ matrix.platform.target }} / ${{ matrix.platform.bits }})
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: ubuntu-22.04
+            target: x86_64
+            bits: 64-bit
+          - runner: ubuntu-22.04
+            target: i686
+            bits: 32-bit
+          - runner: ubuntu-22.04
+            target: aarch64
+            bits: 64-bit ARM
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist
+          sccache: true
+          manylinux: musllinux_1_2
+      - name: Upload wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-musllinux-${{ matrix.platform.target }}
+          path: dist
+
+  windows:
+    name: Windows (${{ matrix.platform.target }} / ${{ matrix.platform.bits }})
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: windows-latest
+            target: x64
+            python_arch: x64
+            bits: 64-bit
+          - runner: windows-latest
+            target: x86
+            python_arch: x86
+            bits: 32-bit
+          - runner: windows-11-arm
+            target: aarch64
+            python_arch: arm64
+            bits: 64-bit ARM
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.platform.python_arch }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-${{ matrix.platform.target }}
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist
+          sccache: true
+      - name: Upload wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-${{ matrix.platform.target }}
+          path: dist
+
+  macos:
+    name: macOS (${{ matrix.platform.target }} / ${{ matrix.platform.bits }})
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: macos-15-intel
+            target: x86_64
+            bits: 64-bit Intel
+          - runner: macos-latest
+            target: aarch64
+            bits: 64-bit Apple Silicon
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.platform.target }}
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist
+          sccache: true
+      - name: Upload wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-${{ matrix.platform.target }}
+          path: dist
+
+  android:
+    name: Android / Termux (${{ matrix.platform.target }} / ${{ matrix.platform.bits }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - target: aarch64-linux-android
+            clang: aarch64-linux-android24-clang
+            linker_env: CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
+            cc_env: CC_aarch64_linux_android
+            ar_env: AR_aarch64_linux_android
+            bits: 64-bit ARM64
+          - target: armv7-linux-androideabi
+            clang: armv7a-linux-androideabi24-clang
+            linker_env: CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER
+            cc_env: CC_armv7_linux_androideabi
+            ar_env: AR_armv7_linux_androideabi
+            bits: 32-bit ARMv7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Rust Android target & maturin
+        run: |
+          rustup target add ${{ matrix.platform.target }}
+          pip install maturin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-${{ matrix.platform.target }}
+      - name: Build Android wheel
+        env:
+          ANDROID_API_LEVEL: 24
+          PYO3_CROSS_PYTHON_VERSION: "3.10"
+          RUSTFLAGS: '-L /tmp/android_py -C link-arg=-Wl,--allow-shlib-undefined -C link-arg=-Wl,--no-as-needed -C link-arg=-lpython3 -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-Wl,-rpath,/data/data/com.termux/files/usr/lib'
+        run: |
+          NDK_BIN="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p /tmp/android_py
+          "${NDK_BIN}/${{ matrix.platform.clang }}" -shared -Wl,-soname,libpython3.so -o /tmp/android_py/libpython3.so -x c /dev/null
+          export ${{ matrix.platform.linker_env }}="${NDK_BIN}/${{ matrix.platform.clang }}"
+          export ${{ matrix.platform.cc_env }}="${NDK_BIN}/${{ matrix.platform.clang }}"
+          export ${{ matrix.platform.ar_env }}="${NDK_BIN}/llvm-ar"
+          maturin build --release --target ${{ matrix.platform.target }} --out dist --compatibility off
+      - name: Upload Android wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-android-${{ matrix.platform.target }}
+          path: dist
+
+  sdist:
+    name: Source Distribution (sdist)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - name: Upload sdist
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-sdist
+          path: dist
+
+  test:
+    name: Test Wheel (${{ matrix.os }})
+    needs: [linux, windows, macos]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux-x86_64
+            runner: ubuntu-22.04
+            artifact: wheels-linux-x86_64
+          - os: windows-x64
+            runner: windows-latest
+            artifact: wheels-windows-x64
+          - os: macos-aarch64
+            runner: macos-latest
+            artifact: wheels-macos-aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download built wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist
+      - name: Install wheel & run pytest
+        shell: bash
+        run: |
+          pip install --no-cache-dir dist/*.whl pytest pytest-asyncio requests
+          pytest -v
+
+  release:
+    name: Publish Release & PyPI
+    runs-on: ubuntu-latest
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs: [lint, linux, musllinux, windows, macos, android, sdist, test]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber \
+            || gh release create "${GITHUB_REF_NAME}" dist/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+      - name: Publish to PyPI
+        env:
+          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -z "${UV_PUBLISH_TOKEN}" ]; then
+            echo "PYPI_API_TOKEN secret is not set; skipping PyPI upload."
+            exit 0
+          fi
+          shopt -s nullglob
+          uv publish dist/*.tar.gz dist/*manylinux*.whl dist/*musllinux*.whl dist/*win*.whl dist/*macosx*.whl dist/*android*.whl
