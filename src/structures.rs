@@ -57,6 +57,42 @@ impl CaseInsensitiveDict {
         Ok(out)
     }
 
+    pub fn empty() -> Self {
+        Self {
+            entries: RwLock::new(Vec::new()),
+        }
+    }
+
+    pub fn get_ci(&self, py: Python<'_>, key: &str) -> Option<String> {
+        let lower = key.to_ascii_lowercase();
+        let guard = self.entries.read().expect("CaseInsensitiveDict lock poisoned");
+        guard
+            .iter()
+            .find(|e| e.lower == lower)
+            .and_then(|e| e.value.bind(py).extract::<String>().ok())
+    }
+
+    pub fn insert_pair(&self, py: Python<'_>, key: String, value: String) -> PyResult<()> {
+        let py_val = value.into_pyobject(py)?.into_any().unbind();
+        self.set_entry(key, py_val);
+        Ok(())
+    }
+
+    pub fn clone_dict(&self, py: Python<'_>) -> Self {
+        let guard = self.entries.read().expect("CaseInsensitiveDict lock poisoned");
+        let entries = guard
+            .iter()
+            .map(|e| Entry {
+                lower: e.lower.clone(),
+                original: e.original.clone(),
+                value: e.value.clone_ref(py),
+            })
+            .collect();
+        Self {
+            entries: RwLock::new(entries),
+        }
+    }
+
     fn set_entry(&self, key: String, value: Py<PyAny>) {
         let lower = key.to_ascii_lowercase();
         let mut guard = self.entries.write().expect("CaseInsensitiveDict lock poisoned");

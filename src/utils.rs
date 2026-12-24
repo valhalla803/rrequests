@@ -411,3 +411,502 @@ pub fn validate_header_pair(name: &str, value: &str) -> Result<(), CoreError> {
     }
     Ok(())
 }
+
+use std::collections::HashMap;
+
+#[pyfunction]
+#[pyo3(signature = (name="rrequests"))]
+pub fn default_user_agent(name: &str) -> String {
+    format!("{name}/{}", env!("CARGO_PKG_VERSION"))
+}
+
+#[pyfunction]
+pub fn default_headers(py: Python<'_>) -> PyResult<crate::structures::CaseInsensitiveDict> {
+    crate::structures::CaseInsensitiveDict::from_string_pairs(
+        py,
+        &[
+            ("User-Agent".to_owned(), default_user_agent("rrequests")),
+            ("Accept-Encoding".to_owned(), "gzip, deflate, br".to_owned()),
+            ("Accept".to_owned(), "*/*".to_owned()),
+            ("Connection".to_owned(), "keep-alive".to_owned()),
+        ],
+    )
+}
+
+#[pyfunction]
+pub fn get_encoding_from_headers(
+    py: Python<'_>,
+    headers: &Bound<'_, PyAny>,
+) -> PyResult<Option<String>> {
+    let mut content_type: Option<String> = None;
+    if let Ok(cid) = headers.extract::<PyRef<'_, crate::structures::CaseInsensitiveDict>>() {
+        content_type = cid.get_ci(py, "content-type");
+    } else if let Ok(items) = headers.call_method0("items") {
+        for item in items.try_iter()? {
+            let (k, v): (String, String) = item?.extract()?;
+            if k.eq_ignore_ascii_case("content-type") {
+                content_type = Some(v);
+                break;
+            }
+        }
+    }
+    let Some(ct) = content_type else {
+        return Ok(None);
+    };
+    let mut parts = ct.split(';');
+    let mime = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    for param in parts {
+        if let Some((k, v)) = param.split_once('=')
+            && k.trim().eq_ignore_ascii_case("charset")
+        {
+            return Ok(Some(
+                v.trim().trim_matches(|c| c == '\'' || c == '"').to_owned(),
+            ));
+        }
+    }
+    if mime.starts_with("text/") {
+        return Ok(Some("ISO-8859-1".to_owned()));
+    }
+    if mime.contains("application/json") {
+        return Ok(Some("utf-8".to_owned()));
+    }
+    Ok(None)
+}
+
+#[pyfunction]
+pub fn prepend_scheme_if_needed(url: &str, new_scheme: &str) -> String {
+    if url.contains("://") {
+        return url.to_owned();
+    }
+    format!("{new_scheme}://{}", url.trim_start_matches('/'))
+}
+
+#[pyfunction]
+pub fn check_header_validity(header: &Bound<'_, PyAny>) -> PyResult<()> {
+    let mut it = header.try_iter()?;
+    let name = it
+        .next()
+        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("Expected 2-tuple"))??;
+    let value = it
+        .next()
+        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("Expected 2-tuple"))??;
+
+    let s_name = if let Ok(s) = name.cast::<PyString>() {
+        s.to_str()?.to_owned()
+    } else if let Ok(b) = name.cast::<pyo3::types::PyBytes>() {
+        b.as_bytes().iter().map(|&c| c as char).collect()
+    } else {
+        let ty = name.get_type().name()?;
+        return Err(CoreError::InvalidHeader(format!(
+            "Header name must be str or bytes, not {ty}"
+        ))
+        .into());
+    };
+
+    let s_val = if let Ok(s) = value.cast::<PyString>() {
+        s.to_str()?.to_owned()
+    } else if let Ok(b) = value.cast::<pyo3::types::PyBytes>() {
+        b.as_bytes().iter().map(|&c| c as char).collect()
+    } else {
+        let ty = value.get_type().name()?;
+        return Err(CoreError::InvalidHeader(format!(
+            "Header value must be str or bytes, not {ty}"
+        ))
+        .into());
+    };
+
+    validate_header_pair(&s_name, &s_val).map_err(Into::into)
+}
+
+#[pyfunction]
+#[pyo3(signature = (url, no_proxy=None))]
+pub fn get_environ_proxies(url: &str, no_proxy: Option<&str>) -> HashMap<String, String> {
+    if should_bypass_proxies(url, no_proxy) {
+        return HashMap::new();
+    }
+    let mut proxies = HashMap::new();
+    for scheme in ["http", "https", "all"] {
+        let lower = format!("{scheme}_proxy");
+        let upper = format!("{}_PROXY", scheme.to_ascii_uppercase());
+        if let Ok(val) = std::env::var(&lower).or_else(|_| std::env::var(&upper))
+            && !val.is_empty()
+        {
+            proxies.insert(scheme.to_owned(), val);
+        }
+    }
+    proxies
+}
+
+#[pyfunction]
+#[pyo3(signature = (request_proxies, session_proxies, url, trust_env=true))]
+pub fn resolve_proxies(
+    request_proxies: Option<&Bound<'_, PyAny>>,
+    session_proxies: Option<&Bound<'_, PyAny>>,
+    url: &str,
+    trust_env: bool,
+) -> PyResult<HashMap<String, String>> {
+    let mut merged: HashMap<String, String> = if trust_env {
+        get_environ_proxies(url, None)
+    } else {
+        HashMap::new()
+    };
+
+    for src in [session_proxies, request_proxies].into_iter().flatten() {
+        if !src.is_none()
+            && let Ok(items) = src.call_method0("items")
+        {
+            for item in items.try_iter()? {
+                let (k, v): (String, Option<String>) = item?.extract()?;
+                if let Some(val) = v {
+                    merged.insert(k, val);
+                } else {
+                    merged.remove(&k);
+                }
+            }
+        }
+    }
+
+    let no_proxy = merged.get("no_proxy").cloned();
+    if !merged.is_empty() && should_bypass_proxies(url, no_proxy.as_deref()) {
+        return Ok(HashMap::new());
+    }
+
+    merged.retain(|k, v| !k.eq_ignore_ascii_case("no_proxy") && !v.is_empty());
+    Ok(merged)
+}
+
+#[pyfunction]
+pub fn normalize_target_proxies<'py>(
+    py: Python<'py>,
+    url: &str,
+    proxies: Option<HashMap<String, String>>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let Some(proxies) = proxies else {
+        return Ok(None);
+    };
+    if proxies.is_empty() {
+        return Ok(None);
+    }
+    let tmp = PyDict::new(py);
+    for (k, v) in &proxies {
+        tmp.set_item(k, v)?;
+    }
+    let selected = select_proxy(url, Some(&tmp))?;
+    let scheme = Url::parse(url)
+        .ok()
+        .map(|u| u.scheme().to_ascii_lowercase())
+        .unwrap_or_default();
+    let out = PyDict::new(py);
+    for (k, v) in &proxies {
+        let lk = k.to_ascii_lowercase();
+        if matches!(
+            lk.as_str(),
+            "http" | "https" | "all" | "http://" | "https://" | "all://"
+        ) {
+            out.set_item(lk.trim_end_matches([':', '/']), v)?;
+        }
+    }
+    if let Some(sel) = selected
+        && (scheme == "http" || scheme == "https")
+    {
+        out.set_item(scheme, sel)?;
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(out))
+    }
+}
+
+#[pyfunction]
+pub fn has_proxy_env() -> bool {
+    const KEYS: &[&str] = &[
+        "http_proxy",
+        "HTTP_PROXY",
+        "https_proxy",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+    ];
+    KEYS.iter().any(|k| std::env::var_os(k).is_some())
+}
+
+#[pyfunction]
+pub fn split_timeout(timeout: &Bound<'_, PyAny>) -> PyResult<(Option<f64>, Option<f64>)> {
+    if timeout.is_none() {
+        return Ok((None, None));
+    }
+    if let Ok(t) = timeout.cast::<pyo3::types::PyTuple>() {
+        if t.len() != 2 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "timeout tuple must be (connect_timeout, read_timeout)",
+            ));
+        }
+        let c = t.get_item(0)?;
+        let r = t.get_item(1)?;
+        let cf = if c.is_none() {
+            None
+        } else {
+            Some(c.extract::<f64>()?)
+        };
+        let rf = if r.is_none() {
+            None
+        } else {
+            Some(r.extract::<f64>()?)
+        };
+        return Ok((cf, rf));
+    }
+    let val = timeout.extract::<f64>()?;
+    Ok((Some(val), Some(val)))
+}
+
+#[pyfunction]
+pub fn to_key_val_list<'py>(
+    py: Python<'py>,
+    value: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyList>>> {
+    if value.is_none() {
+        return Ok(None);
+    }
+    if value.is_instance_of::<PyString>()
+        || value.is_instance_of::<pyo3::types::PyBytes>()
+        || value.is_instance_of::<pyo3::types::PyBool>()
+        || value.is_instance_of::<pyo3::types::PyInt>()
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "cannot encode objects that are not 2-tuples",
+        ));
+    }
+    if let Ok(items) = value.call_method0("items") {
+        let out = PyList::empty(py);
+        for item in items.try_iter()? {
+            out.append(item?)?;
+        }
+        return Ok(Some(out));
+    }
+    let out = PyList::empty(py);
+    for item in value.try_iter()? {
+        out.append(item?)?;
+    }
+    Ok(Some(out))
+}
+
+#[pyfunction]
+pub fn from_key_val_list<'py>(
+    py: Python<'py>,
+    value: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    if value.is_none() {
+        return Ok(None);
+    }
+    if value.is_instance_of::<PyString>()
+        || value.is_instance_of::<pyo3::types::PyBytes>()
+        || value.is_instance_of::<pyo3::types::PyBool>()
+        || value.is_instance_of::<pyo3::types::PyInt>()
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "cannot encode objects that are not 2-tuples",
+        ));
+    }
+    let out = PyDict::new(py);
+    if let Ok(items) = value.call_method0("items") {
+        for item in items.try_iter()? {
+            let pair = item?;
+            let mut it = pair.try_iter()?;
+            if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                out.set_item(k?, v?)?;
+            }
+        }
+    } else {
+        for item in value.try_iter()? {
+            let pair = item?;
+            let mut it = pair.try_iter()?;
+            if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                out.set_item(k?, v?)?;
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+#[pyfunction]
+pub fn guess_filename(obj: &Bound<'_, PyAny>) -> Option<String> {
+    let name = obj.getattr("name").ok()?.extract::<String>().ok()?;
+    if name.is_empty() || (name.starts_with('<') && name.ends_with('>')) {
+        return None;
+    }
+    std::path::Path::new(&name)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+}
+
+#[pyfunction]
+pub fn encode_params(data: &Bound<'_, PyAny>) -> PyResult<String> {
+    if let Ok(s) = data.cast::<PyString>() {
+        return Ok(s.to_str()?.to_owned());
+    }
+    if let Ok(b) = data.cast::<pyo3::types::PyBytes>() {
+        return Ok(String::from_utf8_lossy(b.as_bytes()).into_owned());
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if let Ok(items) = data.call_method0("items") {
+        for item in items.try_iter()? {
+            let pair = item?;
+            let mut it = pair.try_iter()?;
+            if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                collect_param_value(&k?, &v?, &mut pairs)?;
+            }
+        }
+    } else {
+        for item in data.try_iter()? {
+            let pair = item?;
+            let mut it = pair.try_iter()?;
+            if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                collect_param_value(&k?, &v?, &mut pairs)?;
+            }
+        }
+    }
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs {
+        ser.append_pair(&k, &v);
+    }
+    Ok(ser.finish())
+}
+
+#[pyfunction]
+#[pyo3(signature = (request_setting, session_setting, dict_class=None))]
+pub fn merge_setting<'py>(
+    py: Python<'py>,
+    request_setting: &Bound<'py, PyAny>,
+    session_setting: &Bound<'py, PyAny>,
+    dict_class: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    if session_setting.is_none() {
+        return Ok(request_setting.clone().unbind());
+    }
+    if request_setting.is_none() {
+        return Ok(session_setting.clone().unbind());
+    }
+
+    let collections_abc = py.import("collections.abc")?;
+    let mapping = collections_abc.getattr("Mapping")?;
+    if !session_setting.is_instance(&mapping)? || !request_setting.is_instance(&mapping)? {
+        return Ok(request_setting.clone().unbind());
+    }
+
+    let cls = match dict_class {
+        Some(c) if !c.is_none() => c.clone(),
+        _ => py.import("collections")?.getattr("OrderedDict")?,
+    };
+    let s_list = to_key_val_list(py, session_setting)?
+        .map(|l| l.into_any())
+        .unwrap_or_else(|| PyList::empty(py).into_any());
+    let r_list = to_key_val_list(py, request_setting)?
+        .map(|l| l.into_any())
+        .unwrap_or_else(|| PyList::empty(py).into_any());
+
+    let merged = cls.call1((s_list,))?;
+    merged.call_method1("update", (r_list,))?;
+
+    let mut to_del: Vec<Py<PyAny>> = Vec::new();
+    for item in merged.call_method0("items")?.try_iter()? {
+        let pair = item?;
+        let mut it = pair.try_iter()?;
+        if let (Some(k), Some(v)) = (it.next(), it.next())
+            && v?.is_none()
+        {
+            to_del.push(k?.unbind());
+        }
+    }
+    for k in to_del {
+        merged.del_item(k.bind(py))?;
+    }
+    Ok(merged.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (request_hooks, session_hooks, dict_class=None))]
+pub fn merge_hooks<'py>(
+    py: Python<'py>,
+    request_hooks: Option<&Bound<'py, PyAny>>,
+    session_hooks: Option<&Bound<'py, PyAny>>,
+    dict_class: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let has_session = match session_hooks {
+        Some(h) if !h.is_none() => h
+            .call_method0("values")
+            .ok()
+            .and_then(|vals| {
+                for v in vals.try_iter().ok()? {
+                    if v.ok()?.is_truthy().ok()? {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            })
+            .unwrap_or(false),
+        _ => false,
+    };
+    let has_request = match request_hooks {
+        Some(h) if !h.is_none() => h
+            .call_method0("values")
+            .ok()
+            .and_then(|vals| {
+                for v in vals.try_iter().ok()? {
+                    if v.ok()?.is_truthy().ok()? {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            })
+            .unwrap_or(false),
+        _ => false,
+    };
+
+    if !has_session {
+        return Ok(request_hooks
+            .filter(|h| !h.is_none())
+            .map(|h| h.clone().unbind())
+            .unwrap_or_else(|| PyDict::new(py).into_any().unbind()));
+    }
+    if !has_request {
+        return Ok(session_hooks.unwrap().clone().unbind());
+    }
+
+    let cls = match dict_class {
+        Some(c) if !c.is_none() => c.clone(),
+        _ => py.import("collections")?.getattr("OrderedDict")?,
+    };
+    let merged = cls.call0()?;
+    let sh = session_hooks.unwrap();
+    let rh = request_hooks.unwrap();
+
+    let mut keys: Vec<String> = Vec::new();
+    for src in [sh, rh] {
+        for k in src.try_iter()? {
+            let ks: String = k?.extract()?;
+            if !keys.contains(&ks) {
+                keys.push(ks);
+            }
+        }
+    }
+    for key in keys {
+        let combined = PyList::empty(py);
+        for src in [sh, rh] {
+            if let Ok(val) = src.call_method1("get", (&key,))
+                && !val.is_none()
+            {
+                if val.is_callable() {
+                    combined.append(val)?;
+                } else if let Ok(it) = val.try_iter() {
+                    for elem in it {
+                        combined.append(elem?)?;
+                    }
+                }
+            }
+        }
+        merged.set_item(key, combined)?;
+    }
+    Ok(merged.unbind())
+}
+

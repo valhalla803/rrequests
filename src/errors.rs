@@ -113,6 +113,12 @@ impl CoreError {
     }
 }
 
+impl From<CoreError> for PyErr {
+    fn from(err: CoreError) -> Self {
+        Python::attach(|py| err.into_py_err(py))
+    }
+}
+
 fn full_error_chain(err: &dyn StdError) -> String {
     let mut parts = vec![err.to_string()];
     let mut current = err.source();

@@ -106,3 +106,87 @@ pub fn build_digest_header(
 
     Ok(Some(format!("Digest {header}")))
 }
+
+use pyo3::exceptions::PyNotImplementedError;
+use pyo3::types::PyBytes;
+
+fn to_latin1(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        Ok(b.as_bytes().iter().map(|&c| c as char).collect())
+    } else {
+        Ok(obj.str()?.to_str()?.to_owned())
+    }
+}
+
+#[pyclass(subclass, module = "rrequests.auth")]
+#[derive(Default)]
+pub struct AuthBase;
+
+#[pymethods]
+impl AuthBase {
+    #[new]
+    #[pyo3(signature = (*_args, **_kwargs))]
+    fn new(_args: &Bound<'_, pyo3::types::PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) -> Self {
+        Self
+    }
+
+    fn __call__(&self, _r: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        Err(PyNotImplementedError::new_err("Auth hooks must be callable."))
+    }
+}
+
+#[pyclass(extends = AuthBase, subclass, module = "rrequests.auth")]
+pub struct HTTPBasicAuth {
+    #[pyo3(get, set)]
+    pub username: Py<PyAny>,
+    #[pyo3(get, set)]
+    pub password: Py<PyAny>,
+}
+
+#[pymethods]
+impl HTTPBasicAuth {
+    #[new]
+    pub fn new(username: Py<PyAny>, password: Py<PyAny>) -> PyClassInitializer<Self> {
+        PyClassInitializer::from(AuthBase).add_subclass(Self { username, password })
+    }
+
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        if let Ok(other_ref) = other.extract::<PyRef<'_, HTTPBasicAuth>>() {
+            let u_eq = self.username.bind(py).eq(other_ref.username.bind(py))?;
+            let p_eq = self.password.bind(py).eq(other_ref.password.bind(py))?;
+            Ok(u_eq && p_eq)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn __call__(&self, py: Python<'_>, r: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let u = to_latin1(self.username.bind(py))?;
+        let p = to_latin1(self.password.bind(py))?;
+        let hdr = format_basic_auth(&u, &p);
+        r.getattr("headers")?.set_item("Authorization", hdr)?;
+        Ok(r.clone().unbind())
+    }
+}
+
+#[pyclass(extends = HTTPBasicAuth, subclass, module = "rrequests.auth")]
+pub struct HTTPProxyAuth;
+
+#[pymethods]
+impl HTTPProxyAuth {
+    #[new]
+    pub fn new(username: Py<PyAny>, password: Py<PyAny>) -> PyClassInitializer<Self> {
+        PyClassInitializer::from(AuthBase)
+            .add_subclass(HTTPBasicAuth { username, password })
+            .add_subclass(Self)
+    }
+
+    fn __call__(slf: PyRef<'_, Self>, py: Python<'_>, r: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let base = slf.as_ref();
+        let u = to_latin1(base.username.bind(py))?;
+        let p = to_latin1(base.password.bind(py))?;
+        let hdr = format_basic_auth(&u, &p);
+        r.getattr("headers")?.set_item("Proxy-Authorization", hdr)?;
+        Ok(r.clone().unbind())
+    }
+}
