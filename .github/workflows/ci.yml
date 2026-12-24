@@ -191,12 +191,14 @@ jobs:
             linker_env: CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
             cc_env: CC_aarch64_linux_android
             ar_env: AR_aarch64_linux_android
+            pydroid_tag: linux_aarch64
             bits: 64-bit ARM64
           - target: armv7-linux-androideabi
             clang: armv7a-linux-androideabi24-clang
             linker_env: CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER
             cc_env: CC_armv7_linux_androideabi
             ar_env: AR_armv7_linux_androideabi
+            pydroid_tag: linux_armv7l
             bits: 32-bit ARMv7
     steps:
       - uses: actions/checkout@v4
@@ -224,6 +226,28 @@ jobs:
           export ${{ matrix.platform.cc_env }}="${REAL_CLANG}"
           export ${{ matrix.platform.ar_env }}="${NDK_BIN}/llvm-ar"
           maturin build --release --target ${{ matrix.platform.target }} --out dist --compatibility off
+      - name: Package Pydroid 3 wheel (${{ matrix.platform.pydroid_tag }})
+        run: |
+          python3 - <<'PY'
+          import glob, os, zipfile
+
+          pydroid_tag = "${{ matrix.platform.pydroid_tag }}"
+          src = glob.glob("dist/*-android_*.whl")[0]
+          parts = os.path.basename(src).rsplit("-", 1)
+          dst = os.path.join("dist", f"{parts[0]}-{pydroid_tag}.whl")
+          with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+              for info in zin.infolist():
+                  data = zin.read(info.filename)
+                  if info.filename.endswith(".dist-info/WHEEL"):
+                      text = data.decode("utf-8")
+                      lines = [
+                          f"Tag: cp310-abi3-{pydroid_tag}" if l.startswith("Tag:") else l
+                          for l in text.splitlines()
+                      ]
+                      data = ("\n".join(lines) + "\n").encode("utf-8")
+                  zout.writestr(info, data)
+          print("Created Pydroid 3 wheel:", dst)
+          PY
       - name: Upload Android wheel
         uses: actions/upload-artifact@v4
         with:
