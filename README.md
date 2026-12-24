@@ -4,42 +4,62 @@
 
 # rrequests
 
-**A drop-in replacement for Python's `requests` library built in Rust — featuring transparent `auto_async`, native `async`/`await`, and non-blocking `sleep`.**
+**A drop-in replacement for Python's `requests` library built in Rust — featuring transparent `auto_async`, native `async`/`await`, zero-copy JSON, and non-blocking `sleep`.**
 
 <p>
   <a href="https://github.com/valhalla803/rrequests/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/valhalla803/rrequests/ci.yml?style=for-the-badge&label=CI" alt="CI Status" /></a>
   <a href="https://github.com/valhalla803/rrequests/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-0EA5E9?style=for-the-badge" alt="License: Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/Rust-reqwest%20%2B%20rustls-E86124?style=for-the-badge&logo=rust&logoColor=white" alt="Rust Native" />
+  <img src="https://img.shields.io/badge/Rust-86%25%20Core-E86124?style=for-the-badge&logo=rust&logoColor=white" alt="86% Rust Core" />
   <img src="https://img.shields.io/badge/Python-3.10%E2%80%933.14-1E3A5F?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/PyO3-0.29-06B6D4?style=for-the-badge" alt="PyO3 0.29" />
 </p>
 
 <p>
+  <a href="#the-idea">The Idea</a> &nbsp;•&nbsp;
   <a href="#features">Features</a> &nbsp;•&nbsp;
   <a href="#benchmarks">Benchmarks</a> &nbsp;•&nbsp;
-  <a href="#quick-start">Quick Start</a> &nbsp;•&nbsp;
-  <a href="#concurrency-utilities">Concurrency</a> &nbsp;•&nbsp;
-  <a href="#architecture">Architecture</a> &nbsp;•&nbsp;
-  <a href="#building-from-source">Build</a>
+  <a href="#installation">Installation</a> &nbsp;•&nbsp;
+  <a href="#usage-guide">Usage Guide</a> &nbsp;•&nbsp;
+  <a href="#how-auto_async-works">How It Works</a> &nbsp;•&nbsp;
+  <a href="#architecture">Architecture</a>
 </p>
 
 </div>
 
 ---
 
-## Why rrequests?
+## The Idea
 
-`rrequests` keeps the familiar, ergonomic API of Python's `requests` while moving HTTP/2 networking, TLS (`rustls`, zero OpenSSL), compression (`gzip`, `brotli`, `deflate`), retries, JSON encoding/decoding (`serde_json`), charset detection (`chardetng`), and streaming into native Rust on a multi-threaded Tokio runtime.
+Python's `requests` library set the gold standard for developer ergonomics, but its pure-Python + `urllib3` stack carries two major limitations:
 
-With a single line — `rrequests.auto_async = True` — ordinary synchronous `requests` code runs concurrently in Rust without rewriting functions to `async def`, while full manual `async`/`await` works natively whenever you want explicit control.
+1. **High per-request Python overhead**: Preparing headers, cookies, URLs, proxies, and parsing JSON all happen in Python under the GIL.
+2. **The Sync vs. Async split**: Getting true concurrency normally forces you to abandon `requests` and rewrite your entire codebase with `async def`, `await`, and a different library (`aiohttp` or `httpx`).
+
+**`rrequests` solves both at once.**
+
+- **~86% Native Rust Core**: Sessions, connection pooling, HTTP/2, TLS (`rustls` — zero OpenSSL dependency), compression (`gzip`, `brotli`, `deflate`), redirects, retries, cookie parsing, Basic/Digest auth, header structures (`CaseInsensitiveDict`), charset detection (`chardetng`), and **zero-copy streaming JSON** all execute in compiled Rust on a multi-threaded Tokio runtime.
+- **Transparent `auto_async = True`**: Flip a single flag and existing synchronous `requests` code immediately runs in parallel on Rust's Tokio runtime — no `async def` rewrite required.
+- **First-class manual `async`/`await`**: When you *are* inside `asyncio`, `AsyncSession`, `aget`/`apost`/..., and `await rrequests.get(...)` bridge directly to Tokio futures without blocking the event loop.
+- **Nothing stalls the thread**: Both I/O and `rrequests.sleep()` release the Python GIL in sync mode and yield via Tokio timers inside `asyncio`.
+
+---
 
 ## Features
 
-- **Drop-in `requests` compatibility**: `get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `request`, `Session`, `Request`, `PreparedRequest`, `Response`, `Response.raw`, `codes`, `auth` (Basic, Proxy, sync & async Digest, `.netrc`, URL credentials), `cookies` (`RequestsCookieJar`), `exceptions`, `structures`, `hooks`, `adapters`, `certs`, `help`, `utils`, and `pickle`.
-- **Transparent `auto_async = True`**: Synchronous request calls return immediately as live handles backed by Tokio futures and resolve transparently on attribute access (`status_code`, `text`, `json()`, etc.) with the Python GIL released.
-- **Manual `async` / `await`**: Use `AsyncSession`, `aget`/`apost`/..., or `await rrequests.get(...)` directly inside `asyncio` without blocking the event loop.
-- **Non-blocking `sleep` & GIL freedom**: `rrequests.sleep(seconds)` yields via Tokio's timer inside `asyncio` (`await rrequests.sleep(1)`) and releases the GIL in sync code so in-flight requests and other threads never stall.
-- **Rust-side retries & streaming**: `HTTPAdapter(max_retries=...)` supports `int`, `rrequests.Retry`, and `urllib3.util.retry.Retry` (with `Retry-After` and exponential backoff in Tokio), alongside backpressured chunked streaming uploads (`data=generator()`) and streaming downloads (`iter_content`, `aiter_content`, `r.raw`).
+| Capability | Details |
+| :--- | :--- |
+| **Drop-in `requests` API** | `get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `request`, `Session`, `Request`, `PreparedRequest`, `Response`, `Response.raw`, `codes`, `hooks`, `structures`, `exceptions`, `utils`, `certs`, `help`, `packages`, and `pickle`. |
+| **Transparent `auto_async`** | Set `rrequests.auto_async = True` (globally, per `Session`, or via `with rrequests.auto_async_mode():`) to execute sync calls concurrently in Rust. |
+| **Native `async` / `await`** | `AsyncSession`, `arequest`/`aget`/`apost`/`aput`/`apatch`/`adelete`/`ahead`/`aoptions`, `aread()`, `atext()`, `ajson()`, `aiter_content()`, `aiter_lines()`. |
+| **Zero-Copy Rust JSON** | Serializes Python objects directly into UTF-8 JSON bytes and deserializes directly into Python objects via `serde::de::DeserializeSeed` with zero intermediate DOM allocation. |
+| **Non-Blocking `sleep`** | `rrequests.sleep(s)` yields via Tokio inside `asyncio` (`await rrequests.sleep(1)`) and releases the GIL in sync code so background tasks never freeze. |
+| **Modern HTTP & TLS** | Pooled HTTP/1.1 & HTTP/2 via `reqwest` + `hyper`, `rustls` TLS (no OpenSSL), `TCP_NODELAY`, automatic `gzip`/`brotli`/`deflate` decompression. |
+| **Rust-Side Retries** | `HTTPAdapter(max_retries=...)` accepts `int`, `rrequests.Retry`, or `urllib3.util.retry.Retry` with exponential backoff and `Retry-After` executed in Tokio. |
+| **Streaming Uploads & Downloads** | Backpressured chunked uploads (`data=generator()`), streaming downloads (`iter_content`, `iter_lines`, `aiter_content`, `aiter_lines`), and file-like `r.raw` (`shutil.copyfileobj`). |
+| **Full Auth & Proxy Support** | Basic, Proxy, sync & async Digest (MD5/SHA-1/SHA-256/SHA-512), `.netrc`, URL-embedded credentials, per-host proxies (`http://host`), SOCKS5, and CIDR `no_proxy` matching. |
+| **Cross-Platform Wheels** | Automated CI builds for 16 targets: Linux (`x86_64`, `i686`, `aarch64`, `armv7`), musllinux, Windows (`x64`, `x86`, `aarch64`), macOS (`x86_64`, `aarch64`), and Android / Termux (`arm64`, `armv7`). |
+
+---
 
 ## Benchmarks
 
@@ -49,69 +69,123 @@ Measured locally via `python benchmarks/bench.py` (`Linux x86_64`, `Python 3.12.
 
 | Client | Total Time | Throughput | vs `requests` |
 | :--- | ---: | ---: | ---: |
-| **`rrequests.Session`** | **270.7 ms** | **1,847 req/s** | **2.26x faster** |
-| `urllib3.PoolManager` | 341.5 ms | 1,464 req/s | 1.79x faster |
-| `httpx.Client` | 519.3 ms | 963 req/s | 1.18x faster |
-| `requests.Session` | 612.9 ms | 816 req/s | 1.00x (baseline) |
+| **`rrequests.Session`** | **185.6 ms** | **2,693 req/s** | **3.60x faster** |
+| `urllib3.PoolManager` | 379.1 ms | 1,319 req/s | 1.76x faster |
+| `httpx.Client` | 576.7 ms | 867 req/s | 1.16x faster |
+| `requests.Session` | 667.4 ms | 749 req/s | 1.00x (baseline) |
 
 ### 2. Concurrent Burst (300 JSON GET)
 
 | Client | Total Time | Throughput | vs `requests` |
 | :--- | ---: | ---: | ---: |
-| **`rrequests.Session(auto_async=True)`** | **207.4 ms** | **1,447 req/s** | **2.01x faster** |
-| `aiohttp.ClientSession` | 249.9 ms | 1,200 req/s | 1.67x faster |
-| **`rrequests.AsyncSession`** | **270.4 ms** | **1,109 req/s** | **1.54x faster** |
-| `requests.Session` (sync) | 417.5 ms | 718 req/s | 1.00x (baseline) |
-| `httpx.AsyncClient` | 4,290.8 ms | 70 req/s | 0.10x |
+| **`rrequests.Session(auto_async=True)`** | **148.3 ms** | **2,023 req/s** | **2.46x faster** |
+| **`rrequests.AsyncSession`** | **228.5 ms** | **1,313 req/s** | **1.59x faster** |
+| `aiohttp.ClientSession` | 243.6 ms | 1,231 req/s | 1.49x faster |
+| `requests.Session` (sync) | 364.1 ms | 824 req/s | 1.00x (baseline) |
+| `httpx.AsyncClient` | 4,254.5 ms | 71 req/s | 0.09x |
 
 ### 3. Real-World I/O Latency (60 × 50 ms API Requests)
 
 | Client | Total Time | vs `requests` |
 | :--- | ---: | ---: |
-| **`rrequests.Session(auto_async=True)`** (sync code, concurrent Rust) | **88.1 ms** | **35.95x faster** |
-| **`rrequests.AsyncSession`** (manual `async`/`await`) | **97.7 ms** | **32.42x faster** |
-| `aiohttp.ClientSession` | 135.3 ms | 23.42x faster |
-| `httpx.AsyncClient` | 292.5 ms | 10.83x faster |
-| `requests.Session` (sync) | 3,168.7 ms | 1.00x (baseline) |
+| **`rrequests.AsyncSession`** (manual `async`/`await`) | **88.6 ms** | **35.55x faster** |
+| **`rrequests.Session(auto_async=True)`** (sync code, concurrent Rust) | **91.3 ms** | **34.50x faster** |
+| `aiohttp.ClientSession` | 136.4 ms | 23.10x faster |
+| `httpx.AsyncClient` | 276.7 ms | 11.38x faster |
+| `requests.Session` (sync) | 3,150.0 ms | 1.00x (baseline) |
+
+### 4. Large JSON Round-Trip (100 × ~35 KB POST + JSON Parse)
+
+| Client | Total Time | vs `requests` |
+| :--- | ---: | ---: |
+| **`rrequests.Session` (sync)** | **150.1 ms** | **1.83x faster** |
+| `urllib3.PoolManager` | 211.2 ms | 1.30x faster |
+| **`rrequests.Session(auto_async=True)`** | **218.3 ms** | **1.26x faster** |
+| `requests.Session` (sync) | 274.7 ms | 1.00x (baseline) |
+| `httpx.Client` (sync) | 317.3 ms | 0.87x |
+| `aiohttp.ClientSession` (concurrent) | 360.1 ms | 0.76x |
 
 > Run `python benchmarks/bench.py` after `maturin develop --release` to reproduce on your machine.
 
-## Quick Start
+---
 
-### 1. Drop-in Synchronous Replacement
+## Installation
+
+### Prebuilt Wheels (GitHub Releases)
+
+Download the wheel for your OS and architecture from [GitHub Releases](https://github.com/valhalla803/rrequests/releases):
+
+```bash
+# Example: Linux x86_64
+pip install https://github.com/valhalla803/rrequests/releases/download/v0.1.0/rrequests-0.1.0-cp310-abi3-manylinux_2_17_x86_64.whl
+
+# Example: Android / Termux (ARM64)
+pip install https://github.com/valhalla803/rrequests/releases/download/v0.1.0/rrequests-0.1.0-cp310-abi3-android_24_arm64_v8a.whl
+```
+
+### Building from Source
+
+Requires Rust (stable), Python `>= 3.10`, and `maturin`:
+
+```bash
+git clone https://github.com/valhalla803/rrequests.git
+cd rrequests
+python3 -m venv .venv
+source .venv/bin/activate
+pip install maturin pytest pytest-asyncio requests aiohttp httpx
+maturin develop --release
+pytest -v
+python benchmarks/bench.py
+```
+
+---
+
+## Usage Guide
+
+### 1. Drop-in Replacement for `requests`
+
+Change one import line — existing code works unchanged:
 
 ```python
 import rrequests as requests
 
 r = requests.get("https://httpbin.org/get", params={"q": "rust"})
+r.raise_for_status()
 print(r.status_code, r.json())
 ```
 
 ### 2. Transparent `auto_async` (Sync Code, Concurrent Execution)
+
+Enable `auto_async` to fire requests immediately on Rust's Tokio runtime without changing your functions to `async def`:
 
 ```python
 import rrequests as requests
 
 requests.auto_async = True
 
-# All three requests launch immediately in parallel on Rust's Tokio runtime
+# All 3 requests start immediately in parallel on Rust's Tokio worker threads
 r1 = requests.get("https://httpbin.org/delay/1")
 r2 = requests.get("https://httpbin.org/delay/1")
 r3 = requests.get("https://httpbin.org/delay/1")
 
-# Accessing any attribute resolves the response (GIL released while waiting)
+# Accessing any attribute transparently resolves the response (GIL released)
 print(r1.status_code, r2.status_code, r3.status_code)  # ~1s total instead of ~3s
 ```
 
 You can also scope `auto_async` to a context block or a single `Session`:
 
 ```python
-with requests.auto_async_mode():
+with requests.auto_async_mode(True):
     responses = [requests.get(url) for url in urls]
     payloads = [r.json() for r in responses]
+
+# Or per-session:
+with requests.Session(auto_async=True) as s:
+    resps = [s.get(url) for url in urls]
+    requests.wait(resps)
 ```
 
-### 3. Manual `async` / `await`
+### 3. Manual `async` / `await` (`AsyncSession` & `aget`/`apost`)
 
 ```python
 import asyncio
@@ -119,39 +193,59 @@ import rrequests
 
 async def main():
     async with rrequests.AsyncSession() as s:
-        r1 = s.get("https://httpbin.org/delay/1")
-        r2 = s.get("https://httpbin.org/delay/1")
-        res1, res2 = await rrequests.gather(r1, r2)
-        print(res1.status_code, res2.status_code)
+        r1, r2 = await rrequests.gather(
+            s.get("https://httpbin.org/delay/1"),
+            s.post("https://httpbin.org/post", json={"engine": "rust"}),
+        )
+        print(r1.status_code, await r2.ajson())
 
-        # Non-blocking Tokio sleep (does not freeze the event loop)
-        await rrequests.sleep(0.5)
-
-        # Async streaming
-        async with await s.get("https://httpbin.org/stream/5", stream=True) as stream:
-            async for line in stream.aiter_lines(decode_unicode=True):
-                print(line)
+        # Non-blocking async streaming
+        async with s.get("https://httpbin.org/stream-bytes/32768", stream=True) as resp:
+            async for chunk in resp.aiter_content(chunk_size=4096):
+                process(chunk)
 
 asyncio.run(main())
 ```
 
-### 4. Retries, Streaming Uploads & `Response.raw`
+### 4. Non-Blocking `sleep` & Concurrency Controls
+
+```python
+import rrequests
+
+# Cap maximum concurrent in-flight requests globally (default: 128)
+rrequests.set_max_concurrency(32)
+
+# Sync mode: releases the Python GIL while sleeping so in-flight requests progress
+rrequests.auto_async = True
+r = rrequests.get("https://httpbin.org/delay/1")
+rrequests.sleep(1)  # Request finishes in Rust during this sleep (~1s total)
+print(r.status_code)
+
+# Async mode: yields via Tokio's timer without blocking the event loop
+# await rrequests.sleep(1)
+```
+
+### 5. Retries, Auth, Streaming Uploads & `Response.raw`
 
 ```python
 import shutil
 import rrequests
 from rrequests.adapters import HTTPAdapter, Retry
+from rrequests.auth import HTTPDigestAuth
 
 with rrequests.Session() as s:
+    # Rust-side retries with exponential backoff & Retry-After
     retry = Retry(total=3, status_forcelist=[429, 502, 503], backoff_factor=0.2)
     s.mount("https://", HTTPAdapter(max_retries=retry))
 
-    # Chunked streaming upload from a generator (constant memory)
-    def chunks():
-        yield b"part-1-"
-        yield b"part-2"
+    # Digest auth (works in sync, auto_async, and AsyncSession)
+    r = s.get("https://httpbin.org/digest-auth/auth/user/pass", auth=HTTPDigestAuth("user", "pass"))
 
-    r = s.post("https://httpbin.org/post", data=chunks())
+    # Backpressured chunked streaming upload
+    def chunks():
+        yield b"chunk-1-"
+        yield b"chunk-2"
+    s.post("https://httpbin.org/post", data=chunks())
 
     # Stream download directly to disk via r.raw
     with s.get("https://httpbin.org/bytes/65536", stream=True) as dl:
@@ -159,22 +253,38 @@ with rrequests.Session() as s:
             shutil.copyfileobj(dl.raw, f)
 ```
 
-## Concurrency Utilities
+---
+
+## How `auto_async` Works
+
+When `auto_async` is enabled:
+
+1. Calling `s.get(url)` builds the request spec in Rust and spawns the HTTP task onto a global multi-threaded Tokio runtime, bounded by a semaphore (`set_max_concurrency`).
+2. It returns a native Rust `Response` handle immediately (in microseconds), holding a `tokio::sync::watch::Receiver` slot.
+3. While Python continues launching more requests or running CPU work, Tokio executes all network I/O, TLS handshakes, redirects, retries, and decompression concurrently on background Rust threads.
+4. The first time your code reads `r.status_code`, `r.json()`, `r.text`, `r.headers`, or calls `rrequests.wait(resps)`, Rust releases the Python GIL and waits on the watch channel until the response arrives.
+5. Inside `asyncio`, `await r` attaches a non-blocking bridge directly to the running event loop via `call_soon_threadsafe`.
+
+---
+
+## Concurrency Utilities Reference
 
 | Function | Behavior |
 | :--- | :--- |
-| `rrequests.auto_async = True` | Enables transparent parallel execution for synchronous request calls. |
+| `rrequests.auto_async = True` | Toggles global `auto_async` via a lock-free Rust `AtomicBool`. |
 | `rrequests.auto_async_mode(True)` | Context manager to temporarily toggle `auto_async`. |
 | `rrequests.sleep(seconds)` | Yields via Tokio inside `asyncio` (`await rrequests.sleep(1)`), or sleeps releasing the GIL in sync code. |
 | `rrequests.asleep(seconds)` | Always returns an awaitable Tokio timer future. |
-| `rrequests.wait(responses, timeout=None)` | Waits for multiple in-flight responses concurrently in Rust. |
+| `rrequests.wait(responses, timeout=None)` | Waits for multiple in-flight responses concurrently in Rust with the GIL released. |
 | `rrequests.gather(*responses)` | Works both synchronously and with `await` inside `asyncio`. |
 | `rrequests.set_max_concurrency(limit)` | Caps maximum concurrent in-flight requests (default `128`). |
 | `rrequests.spawn(fn, *args)` / `map_concurrent(fn, items)` | Offloads blocking Python callables onto background worker threads. |
 
+---
+
 ## Architecture
 
-`rrequests` is **~85% Rust / ~15% Python**: the entire HTTP core, models, session engine, adapters, structures, auth, cookies, status codes, JSON, and Tokio runtime live in native Rust, with only a minimal Python compatibility layer on top.
+`rrequests` is **~86% Rust / ~14% Python**: the entire HTTP core, models, session engine, adapters, structures, auth, cookies, status codes, JSON, and Tokio runtime live in native Rust, with only a minimal Python compatibility layer on top.
 
 ```text
 rrequests/
@@ -185,6 +295,7 @@ rrequests/
 │   ├── client.rs             # Pooled reqwest/rustls HTTP/2 engine, redirects, retries, chunked uploads
 │   ├── fast_path.rs          # Single-call Rust request builder bypassing Request/PreparedRequest
 │   ├── response.rs           # NativeResponse (sync, auto_async watch slot, asyncio, chardetng, streaming)
+│   ├── json.rs               # Zero-copy streaming JSON serializer & DeserializeSeed parser
 │   ├── adapters.rs           # Native Retry, BaseAdapter, and HTTPAdapter
 │   ├── status_codes.rs       # Native LookupDict and HTTP status code registry
 │   ├── structures.rs         # Native Rust CaseInsensitiveDict
@@ -192,30 +303,16 @@ rrequests/
 │   ├── auth.rs               # Native AuthBase, HTTPBasicAuth, HTTPProxyAuth, and Digest hash builders
 │   ├── utils.rs              # Native header/URL/proxy/CIDR/timeout/settings utilities
 │   ├── runtime.rs            # Multi-threaded Tokio runtime, concurrency semaphore, asyncio Future bridge
-│   ├── json.rs               # GIL-free Rust serde_json encoder/decoder
 │   ├── sleep.rs              # GIL-free sync sleep and non-blocking Tokio asyncio sleep
 │   ├── request.rs            # RequestSpec, URL validation, RetryPolicy
 │   └── errors.rs             # Exact mapping to rrequests.exceptions.*
 ├── python/rrequests/         # Minimal Python bindings, async generators, cookie jar, and type stubs
 ├── tests/                    # Automated test suite (sync, auto_async, asyncio, parity, regressions)
 ├── benchmarks/bench.py       # Reproducible rrequests vs requests/urllib3/httpx/aiohttp benchmarks
-└── .github/workflows/ci.yml  # Automated test and multi-platform 32/64-bit wheel builds
+└── .github/workflows/        # Automated multi-platform 32/64-bit wheel builds & releases
 ```
 
-## Building from Source
-
-Requires Rust (stable), Python `>= 3.10`, and `maturin`:
-
-```bash
-git clone https://github.com/valhalla803/rrequests.git
-cd rrequests
-python3 -m venv .venv
-source .venv/bin/activate
-pip install maturin pytest pytest-asyncio requests
-maturin develop --release
-pytest -v
-python benchmarks/bench.py
-```
+---
 
 ## License
 
