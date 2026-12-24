@@ -43,24 +43,36 @@ With a single line — `rrequests.auto_async = True` — ordinary synchronous `r
 
 ## Benchmarks
 
-Measured locally via `python benchmarks/bench.py` (`Linux x86_64`, `Python 3.12.16`, `requests 2.34.2`, `rrequests 0.1.0` release build) against a local multithreaded HTTP/1.1 keep-alive server with `TCP_NODELAY`.
+Measured locally via `python benchmarks/bench.py` (`Linux x86_64`, `Python 3.12.16`, `rrequests 0.1.0` release build, `requests 2.34.2`, `urllib3 2.8.1`, `httpx 0.29.0`, `aiohttp 3.14.5`) against a local multithreaded HTTP/1.1 keep-alive server with `TCP_NODELAY`.
 
-### 1. Throughput & Sequential Overhead
+### 1. Sequential Throughput (500 JSON GET)
 
-| Workload | `requests.Session` | `rrequests` | Speedup |
+| Client | Total Time | Throughput | vs `requests` |
 | :--- | ---: | ---: | ---: |
-| 500 sequential JSON GET (sync) | 706.4 ms (708 req/s) | **300.3 ms (1,665 req/s)** | **2.35x faster** |
-| 300 burst JSON GET (`auto_async=True`) | 362.4 ms (828 req/s) | **151.7 ms (1,978 req/s)** | **2.39x faster** |
-| 300 burst JSON GET (`AsyncSession`) | 362.4 ms (828 req/s) | **288.4 ms (1,040 req/s)** | **1.26x faster** |
-| 100 large JSON POST + parse (~35 KB) | 318.8 ms | **237.4 ms** | **1.34x faster** |
+| **`rrequests.Session`** | **270.7 ms** | **1,847 req/s** | **2.26x faster** |
+| `urllib3.PoolManager` | 341.5 ms | 1,464 req/s | 1.79x faster |
+| `httpx.Client` | 519.3 ms | 963 req/s | 1.18x faster |
+| `requests.Session` | 612.9 ms | 816 req/s | 1.00x (baseline) |
 
-### 2. Real-World I/O Latency (60 × 50 ms API Requests)
+### 2. Concurrent Burst (300 JSON GET)
 
-| Client Mode | Total Time | Speedup |
+| Client | Total Time | Throughput | vs `requests` |
+| :--- | ---: | ---: | ---: |
+| **`rrequests.Session(auto_async=True)`** | **207.4 ms** | **1,447 req/s** | **2.01x faster** |
+| `aiohttp.ClientSession` | 249.9 ms | 1,200 req/s | 1.67x faster |
+| **`rrequests.AsyncSession`** | **270.4 ms** | **1,109 req/s** | **1.54x faster** |
+| `requests.Session` (sync) | 417.5 ms | 718 req/s | 1.00x (baseline) |
+| `httpx.AsyncClient` | 4,290.8 ms | 70 req/s | 0.10x |
+
+### 3. Real-World I/O Latency (60 × 50 ms API Requests)
+
+| Client | Total Time | vs `requests` |
 | :--- | ---: | ---: |
-| `requests.Session` (sync) | 3,156.2 ms | Baseline |
-| **`rrequests.Session(auto_async=True)`** (sync code, concurrent Rust) | **89.0 ms** | **35.4x faster** |
-| **`rrequests.AsyncSession`** (manual `async`/`await`) | **100.2 ms** | **31.5x faster** |
+| **`rrequests.Session(auto_async=True)`** (sync code, concurrent Rust) | **88.1 ms** | **35.95x faster** |
+| **`rrequests.AsyncSession`** (manual `async`/`await`) | **97.7 ms** | **32.42x faster** |
+| `aiohttp.ClientSession` | 135.3 ms | 23.42x faster |
+| `httpx.AsyncClient` | 292.5 ms | 10.83x faster |
+| `requests.Session` (sync) | 3,168.7 ms | 1.00x (baseline) |
 
 > Run `python benchmarks/bench.py` after `maturin develop --release` to reproduce on your machine.
 
@@ -162,25 +174,31 @@ with rrequests.Session() as s:
 
 ## Architecture
 
+`rrequests` is **~85% Rust / ~15% Python**: the entire HTTP core, models, session engine, adapters, structures, auth, cookies, status codes, JSON, and Tokio runtime live in native Rust, with only a minimal Python compatibility layer on top.
+
 ```text
 rrequests/
 ├── assets/logo.png           # Project emblem
 ├── src/                      # Native Rust PyO3 extension (rrequests._core)
+│   ├── session.rs            # Native Session, AsyncSession, atomic auto_async flag, top-level api_request
+│   ├── models.rs             # Native Request, PreparedRequest, and lazy Response
 │   ├── client.rs             # Pooled reqwest/rustls HTTP/2 engine, redirects, retries, chunked uploads
-│   ├── fast_path.rs          # Single-call Rust request builder bypassing Python Request/PreparedRequest
+│   ├── fast_path.rs          # Single-call Rust request builder bypassing Request/PreparedRequest
 │   ├── response.rs           # NativeResponse (sync, auto_async watch slot, asyncio, chardetng, streaming)
+│   ├── adapters.rs           # Native Retry, BaseAdapter, and HTTPAdapter
+│   ├── status_codes.rs       # Native LookupDict and HTTP status code registry
 │   ├── structures.rs         # Native Rust CaseInsensitiveDict
 │   ├── cookies.rs            # Native RFC 6265 Set-Cookie parser & Cookie header matcher
-│   ├── auth.rs               # Native Basic & Digest (MD5/SHA-1/SHA-256/SHA-512) auth builders
-│   ├── utils.rs              # Native Link/Dict/List header parsers, URI requoting, CIDR & proxy matching
+│   ├── auth.rs               # Native AuthBase, HTTPBasicAuth, HTTPProxyAuth, and Digest hash builders
+│   ├── utils.rs              # Native header/URL/proxy/CIDR/timeout/settings utilities
 │   ├── runtime.rs            # Multi-threaded Tokio runtime, concurrency semaphore, asyncio Future bridge
 │   ├── json.rs               # GIL-free Rust serde_json encoder/decoder
 │   ├── sleep.rs              # GIL-free sync sleep and non-blocking Tokio asyncio sleep
 │   ├── request.rs            # RequestSpec, URL validation, RetryPolicy
 │   └── errors.rs             # Exact mapping to rrequests.exceptions.*
-├── python/rrequests/         # Thin drop-in Python compatibility facade + type stubs
+├── python/rrequests/         # Minimal Python bindings, async generators, cookie jar, and type stubs
 ├── tests/                    # Automated test suite (sync, auto_async, asyncio, parity, regressions)
-├── benchmarks/bench.py       # Reproducible rrequests vs requests benchmark suite
+├── benchmarks/bench.py       # Reproducible rrequests vs requests/urllib3/httpx/aiohttp benchmarks
 └── .github/workflows/ci.yml  # Automated test and multi-platform 32/64-bit wheel builds
 ```
 
