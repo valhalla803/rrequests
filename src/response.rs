@@ -301,9 +301,64 @@ impl NativeResponse {
         Ok(self.resolve_data(py)?.headers.clone())
     }
 
+    pub fn headers_dict(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<crate::structures::CaseInsensitiveDict> {
+        let data = self.resolve_data(py)?;
+        crate::structures::CaseInsensitiveDict::from_string_pairs(py, &data.headers)
+    }
+
     #[getter]
     pub fn set_cookies(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         Ok(self.resolve_data(py)?.set_cookies.clone())
+    }
+
+    pub fn has_set_cookies(&self, py: Python<'_>) -> PyResult<bool> {
+        let data = self.resolve_data(py)?;
+        if !data.set_cookies.is_empty() {
+            return Ok(true);
+        }
+        Ok(data.history.iter().any(|h| !h.set_cookies.is_empty()))
+    }
+
+    pub fn all_set_cookies(&self, py: Python<'_>) -> PyResult<Vec<(String, Vec<String>)>> {
+        let data = self.resolve_data(py)?;
+        let mut out = Vec::new();
+        for h in &data.history {
+            if !h.set_cookies.is_empty() {
+                out.push((h.url.clone(), h.set_cookies.clone()));
+            }
+        }
+        if !data.set_cookies.is_empty() {
+            out.push((data.url.clone(), data.set_cookies.clone()));
+        }
+        Ok(out)
+    }
+
+    #[getter]
+    pub fn ok(&self, py: Python<'_>) -> PyResult<bool> {
+        Ok(self.resolve_data(py)?.status_code < 400)
+    }
+
+    #[getter]
+    pub fn is_redirect(&self, py: Python<'_>) -> PyResult<bool> {
+        let data = self.resolve_data(py)?;
+        let has_loc = data
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("location"));
+        Ok(has_loc && matches!(data.status_code, 301 | 302 | 303 | 307 | 308))
+    }
+
+    #[getter]
+    pub fn is_permanent_redirect(&self, py: Python<'_>) -> PyResult<bool> {
+        let data = self.resolve_data(py)?;
+        let has_loc = data
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("location"));
+        Ok(has_loc && matches!(data.status_code, 301 | 308))
     }
 
     #[getter]

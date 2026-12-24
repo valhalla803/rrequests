@@ -104,7 +104,7 @@ impl NativeClient {
         let parsed_url = parse_and_validate_url(url).map_err(|e| e.into_py_err(py))?;
 
         let body = if let Some(mf) = multipart_fields {
-            RequestBody::Multipart(extract_multipart(mf)?)
+            RequestBody::Multipart(extract_multipart_fields(mf)?)
         } else if let Some(j) = json_obj {
             RequestBody::Json(py_to_json_bytes(j)?)
         } else if let Some(form) = form_fields {
@@ -147,6 +147,111 @@ impl NativeClient {
             stream,
             retry,
         };
+
+        if auto_async {
+            let (tx, rx) = watch::channel(None);
+            let handle = runtime().spawn(async move {
+                let res = execute_request(client, spec).await;
+                let _ = tx.send(Some(res));
+            });
+            return Ok(NativeResponse::from_slot(ResponseSlot::pending(
+                rx,
+                handle.abort_handle(),
+            )));
+        }
+
+        let res = py.detach(move || runtime().block_on(execute_request(client, spec)));
+        let data = res.map_err(|e| e.into_py_err(py))?;
+        Ok(NativeResponse::from_data(data))
+    }
+
+    #[pyo3(signature = (
+        method,
+        url,
+        session_headers = None,
+        request_headers = None,
+        session_params = None,
+        request_params = None,
+        data = None,
+        json_obj = None,
+        multipart_fields = None,
+        auth_pair = None,
+        cookie_header = None,
+        connect_timeout = None,
+        read_timeout = None,
+        allow_redirects = true,
+        max_redirects = 30,
+        stream = false,
+        verify = None,
+        proxies = None,
+        cert = None,
+        retry_policy = None,
+        auto_async = false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_fast(
+        &self,
+        py: Python<'_>,
+        method: &str,
+        url: &str,
+        session_headers: Option<&Bound<'_, crate::structures::CaseInsensitiveDict>>,
+        request_headers: Option<&Bound<'_, PyAny>>,
+        session_params: Option<&Bound<'_, PyAny>>,
+        request_params: Option<&Bound<'_, PyAny>>,
+        data: Option<&Bound<'_, PyAny>>,
+        json_obj: Option<&Bound<'_, PyAny>>,
+        multipart_fields: Option<&Bound<'_, PyList>>,
+        auth_pair: Option<(String, String)>,
+        cookie_header: Option<String>,
+        connect_timeout: Option<f64>,
+        read_timeout: Option<f64>,
+        allow_redirects: bool,
+        max_redirects: usize,
+        stream: bool,
+        verify: Option<&Bound<'_, PyAny>>,
+        proxies: Option<&Bound<'_, PyDict>>,
+        cert: Option<&Bound<'_, PyAny>>,
+        retry_policy: Option<&Bound<'_, PyDict>>,
+        auto_async: bool,
+    ) -> PyResult<NativeResponse> {
+        let verify_mode = extract_verify(verify)?;
+        let proxy_cfg = extract_proxies(proxies)?;
+        let client_cert = extract_cert(cert)?;
+        let retry = extract_retry_policy(retry_policy)?;
+
+        let connect_dur = validate_opt_timeout(connect_timeout)?;
+        let read_dur = validate_opt_timeout(read_timeout)?;
+
+        let spec = crate::fast_path::build_fast_request_spec(
+            py,
+            method,
+            url,
+            session_headers,
+            request_headers,
+            session_params,
+            request_params,
+            data,
+            json_obj,
+            multipart_fields,
+            auth_pair,
+            cookie_header,
+            read_dur,
+            allow_redirects,
+            max_redirects,
+            stream,
+            retry,
+        )?;
+
+        let key = ClientKey {
+            verify: verify_mode,
+            proxies: proxy_cfg,
+            cert: client_cert,
+            connect_timeout_us: connect_dur.map(|d| d.as_micros().min(u64::MAX as u128) as u64),
+        };
+
+        let client = self
+            .get_or_build_client(&key)
+            .map_err(|e| e.into_py_err(py))?;
 
         if auto_async {
             let (tx, rx) = watch::channel(None);
@@ -899,7 +1004,7 @@ fn extract_retry_policy(dict: Option<&Bound<'_, PyDict>>) -> PyResult<Option<Ret
     }))
 }
 
-fn extract_multipart(list: &Bound<'_, PyList>) -> PyResult<Vec<MultipartField>> {
+pub(crate) fn extract_multipart_fields(list: &Bound<'_, PyList>) -> PyResult<Vec<MultipartField>> {
     let mut out = Vec::with_capacity(list.len());
     for item in list.iter() {
         let tup = item.cast::<PyTuple>()?;
