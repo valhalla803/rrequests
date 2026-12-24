@@ -7,8 +7,56 @@ and explicit `async`/`await` via `AsyncSession` or `aget`/`apost`/...
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import os
+import sys
+import sysconfig
 from logging import NullHandler
+
+
+def _preload_android_libpython() -> None:
+    """Promotes the active libpython shared library to RTLD_GLOBAL on Android/Termux.
+
+    Android's Bionic linker requires extension modules without a hardcoded versioned
+    DT_NEEDED libpython entry to find Python C-API symbols in the global namespace.
+    """
+    is_android = (
+        sys.platform == "android"
+        or hasattr(sys, "getandroidapilevel")
+        or "ANDROID_ROOT" in os.environ
+        or "TERMUX_VERSION" in os.environ
+    )
+    if not is_android:
+        return
+
+    ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+    ldlib = sysconfig.get_config_var("LDLIBRARY")
+    libdir = sysconfig.get_config_var("LIBDIR")
+
+    candidates: list[str] = []
+    if ldlib:
+        candidates.append(ldlib)
+        if libdir:
+            candidates.append(os.path.join(libdir, ldlib))
+    candidates.extend([f"libpython{ver}.so", f"libpython{ver}.so.1.0"])
+    if libdir:
+        candidates.extend(
+            [
+                os.path.join(libdir, f"libpython{ver}.so"),
+                os.path.join(libdir, f"libpython{ver}.so.1.0"),
+            ]
+        )
+
+    for lib in candidates:
+        try:
+            ctypes.CDLL(lib, mode=ctypes.RTLD_GLOBAL)
+            return
+        except OSError:
+            continue
+
+
+_preload_android_libpython()
 
 from . import (
     adapters,
