@@ -64,47 +64,47 @@ Python's `requests` library set the gold standard for developer ergonomics, but 
 
 ## Benchmarks
 
-Measured locally via `python benchmarks/bench.py` (`Linux x86_64`, `Python 3.12.16`, `rrequests 0.1.0` release build, `requests 2.34.2`, `urllib3 2.8.1`, `httpx 0.29.0`, `aiohttp 3.14.5`) against a local multithreaded HTTP/1.1 keep-alive server with `TCP_NODELAY`.
+Measured locally via `python benchmarks/bench.py` (`Linux x86_64`, `Python 3.12.16`, `rrequests 0.1.0` Fat-LTO release build, `requests 2.34.2`, `urllib3 2.8.1`, `httpx 0.29.0`, `aiohttp 3.14.5`) against a local multithreaded HTTP/1.1 keep-alive server with `TCP_NODELAY`.
 
 ### 1. Sequential Throughput (500 JSON GET)
 
 | Client | Total Time | Throughput | vs `requests` |
 | :--- | ---: | ---: | ---: |
-| **`rrequests.Session`** | **185.6 ms** | **2,693 req/s** | **3.60x faster** |
-| `urllib3.PoolManager` | 379.1 ms | 1,319 req/s | 1.76x faster |
-| `httpx.Client` | 576.7 ms | 867 req/s | 1.16x faster |
-| `requests.Session` | 667.4 ms | 749 req/s | 1.00x (baseline) |
+| **`rrequests.Session`** | **267.5 ms** | **1,869 req/s** | **2.46x faster** |
+| `urllib3.PoolManager` | 354.4 ms | 1,411 req/s | 1.86x faster |
+| `httpx.Client` | 544.9 ms | 918 req/s | 1.21x faster |
+| `requests.Session` | 659.3 ms | 758 req/s | 1.00x (baseline) |
 
 ### 2. Concurrent Burst (300 JSON GET)
 
 | Client | Total Time | Throughput | vs `requests` |
 | :--- | ---: | ---: | ---: |
-| **`rrequests.Session(auto_async=True)`** | **148.3 ms** | **2,023 req/s** | **2.46x faster** |
-| **`rrequests.AsyncSession`** | **228.5 ms** | **1,313 req/s** | **1.59x faster** |
-| `aiohttp.ClientSession` | 243.6 ms | 1,231 req/s | 1.49x faster |
-| `requests.Session` (sync) | 364.1 ms | 824 req/s | 1.00x (baseline) |
-| `httpx.AsyncClient` | 4,254.5 ms | 71 req/s | 0.09x |
+| **`rrequests.Session(auto_async=True)`** | **175.4 ms** | **1,710 req/s** | **2.21x faster** |
+| **`rrequests.AsyncSession`** | **205.7 ms** | **1,458 req/s** | **1.88x faster** |
+| `aiohttp.ClientSession` | 225.7 ms | 1,329 req/s | 1.72x faster |
+| `requests.Session` (sync) | 387.3 ms | 775 req/s | 1.00x (baseline) |
+| `httpx.AsyncClient` | 4,138.0 ms | 72 req/s | 0.09x |
 
 ### 3. Real-World I/O Latency (60 × 50 ms API Requests)
 
 | Client | Total Time | vs `requests` |
 | :--- | ---: | ---: |
-| **`rrequests.AsyncSession`** (manual `async`/`await`) | **88.6 ms** | **35.55x faster** |
-| **`rrequests.Session(auto_async=True)`** (sync code, concurrent Rust) | **91.3 ms** | **34.50x faster** |
-| `aiohttp.ClientSession` | 136.4 ms | 23.10x faster |
-| `httpx.AsyncClient` | 276.7 ms | 11.38x faster |
-| `requests.Session` (sync) | 3,150.0 ms | 1.00x (baseline) |
+| **`rrequests.Session(auto_async=True)`** (sync code, concurrent Rust) | **87.9 ms** | **35.93x faster** |
+| **`rrequests.AsyncSession`** (manual `async`/`await`) | **104.2 ms** | **30.33x faster** |
+| `aiohttp.ClientSession` | 135.6 ms | 23.30x faster |
+| `httpx.AsyncClient` | 297.7 ms | 10.62x faster |
+| `requests.Session` (sync) | 3,159.9 ms | 1.00x (baseline) |
 
 ### 4. Large JSON Round-Trip (100 × ~35 KB POST + JSON Parse)
 
 | Client | Total Time | vs `requests` |
 | :--- | ---: | ---: |
-| **`rrequests.Session` (sync)** | **150.1 ms** | **1.83x faster** |
-| `urllib3.PoolManager` | 211.2 ms | 1.30x faster |
-| **`rrequests.Session(auto_async=True)`** | **218.3 ms** | **1.26x faster** |
-| `requests.Session` (sync) | 274.7 ms | 1.00x (baseline) |
-| `httpx.Client` (sync) | 317.3 ms | 0.87x |
-| `aiohttp.ClientSession` (concurrent) | 360.1 ms | 0.76x |
+| **`rrequests.Session` (sync)** | **169.5 ms** | **1.64x faster** |
+| `urllib3.PoolManager` | 214.0 ms | 1.30x faster |
+| **`rrequests.Session(auto_async=True)`** | **236.4 ms** | **1.18x faster** |
+| `requests.Session` (sync) | 278.4 ms | 1.00x (baseline) |
+| `httpx.Client` (sync) | 292.1 ms | 0.95x |
+| `aiohttp.ClientSession` (concurrent) | 367.2 ms | 0.76x |
 
 > Run `python benchmarks/bench.py` after `maturin develop --release` to reproduce on your machine.
 
