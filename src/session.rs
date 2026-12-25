@@ -124,8 +124,11 @@ fn default_hooks_dict<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     Ok(d)
 }
 
-fn has_response_hooks(hooks: &Bound<'_, PyDict>) -> bool {
-    if let Ok(Some(val)) = hooks.get_item("response") {
+fn has_response_hooks(py: Python<'_>, hooks: &Bound<'_, PyDict>) -> bool {
+    if let Ok(Some(val)) = hooks.get_item(pyo3::intern!(py, "response")) {
+        if let Ok(list) = val.cast::<PyList>() {
+            return !list.is_empty();
+        }
         return val.is_truthy().unwrap_or(false);
     }
     false
@@ -160,6 +163,8 @@ pub struct Session {
     #[pyo3(get, set)]
     pub _auto_async_override: Option<bool>,
     #[pyo3(get, set)]
+    pub cache_ttl: Option<f64>,
+    #[pyo3(get, set)]
     pub _owns_client: bool,
     #[pyo3(get, set)]
     pub _client: Py<NativeClient>,
@@ -181,10 +186,11 @@ impl Session {
 #[pymethods]
 impl Session {
     #[new]
-    #[pyo3(signature = (*, auto_async=None, _client=None))]
+    #[pyo3(signature = (*, auto_async=None, cache_ttl=None, _client=None))]
     pub fn new(
         py: Python<'_>,
         auto_async: Option<bool>,
+        cache_ttl: Option<f64>,
         _client: Option<Py<NativeClient>>,
     ) -> PyResult<Self> {
         let hdrs = Py::new(py, default_headers(py)?)?.into_any();
@@ -219,10 +225,15 @@ impl Session {
             cookies: jar,
             adapters: adapters.unbind(),
             _auto_async_override: auto_async,
+            cache_ttl,
             _owns_client: owns_client,
             _client: client,
             has_custom_adapters: false,
         })
+    }
+
+    pub fn clear_cache(&self, py: Python<'_>) {
+        self._client.bind(py).borrow().clear_cache();
     }
 
     fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -543,6 +554,7 @@ impl Session {
         json=None,
         *,
         auto_async=None,
+        cache_ttl=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn request(
@@ -565,16 +577,24 @@ impl Session {
         cert: Option<&Bound<'_, PyAny>>,
         json: Option<&Bound<'_, PyAny>>,
         auto_async: Option<bool>,
+        cache_ttl: Option<f64>,
     ) -> PyResult<Py<Response>> {
         let s = slf.borrow();
-        let eff_auth_py: Py<PyAny> = match auth {
-            Some(a) if !a.is_none() => a.clone().unbind(),
-            _ => s.auth.clone_ref(py),
+        let (mut auth_pair, has_custom_auth) = match auth {
+            Some(a) if !a.is_none() => {
+                let pair = extract_basic_auth_pair(py, a)?;
+                let custom = pair.is_none();
+                (pair, custom)
+            }
+            _ if !s.auth.is_none(py) => {
+                let pair = extract_basic_auth_pair(py, s.auth.bind(py))?;
+                let custom = pair.is_none();
+                (pair, custom)
+            }
+            _ => (None, false),
         };
-        let mut auth_pair = extract_basic_auth_pair(py, eff_auth_py.bind(py))?;
-        let has_custom_auth = !eff_auth_py.is_none(py) && auth_pair.is_none();
         let has_hooks = hooks.is_some_and(|h| !h.is_none() && h.is_truthy().unwrap_or(false))
-            || has_response_hooks(s.hooks.bind(py));
+            || has_response_hooks(py, s.hooks.bind(py));
         let has_files = files.is_some_and(|f| !f.is_none());
 
         if !has_files && !has_custom_auth && !has_hooks {
@@ -622,7 +642,7 @@ impl Session {
 
                 let has_req_cookies =
                     cookies.is_some_and(|c| !c.is_none() && c.is_truthy().unwrap_or(false));
-                let has_sess_cookies = match s.cookies.bind(py).getattr("_cookies") {
+                let has_sess_cookies = match s.cookies.bind(py).getattr(pyo3::intern!(py, "_cookies")) {
                     Ok(inner) => match inner.cast::<PyDict>() {
                         Ok(d) => !d.is_empty(),
                         Err(_) => s.cookies.bind(py).len().unwrap_or(0) > 0,
@@ -651,6 +671,7 @@ impl Session {
                     None => (None, None),
                 };
                 let use_auto_async = s.effective_auto_async(auto_async);
+                let eff_cache_ttl = cache_ttl.or(s.cache_ttl);
                 let retry_policy_opt: Option<Bound<'_, PyDict>> = match &adapter_opt {
                     Some(a) => a.bind(py).extract::<PyRef<'_, HTTPAdapter>>()?.to_retry_dict(py)?,
                     None => None,
@@ -705,13 +726,19 @@ impl Session {
                     eff_cert.as_ref().map(|c| c.bind(py)),
                     retry_policy_opt.as_ref(),
                     use_auto_async,
+                    eff_cache_ttl,
                 )?;
 
                 let native_py = Py::new(py, native)?;
+                let fast_method = if method.bytes().all(|b| !b.is_ascii_lowercase()) {
+                    method.to_owned()
+                } else {
+                    method.to_ascii_uppercase()
+                };
                 let resp = Response::from_fast(
                     native_py.clone_ref(py),
                     Some(slf.clone().into_any().unbind()),
-                    method.to_ascii_uppercase(),
+                    fast_method,
                     url.to_owned(),
                     !use_auto_async,
                 );
@@ -955,7 +982,7 @@ impl Session {
         if kwargs.is_none_or(|d| d.is_empty()) {
             return Self::request(
                 slf, py, "GET", url, None, None, None, None, None, None, None, true, None, None,
-                None, None, None, None, None,
+                None, None, None, None, None, None,
             );
         }
         let kw = ensure_kw(py, kwargs)?;
@@ -975,7 +1002,7 @@ impl Session {
         if kwargs.is_none_or(|d| d.is_empty()) {
             return Self::request(
                 slf, py, "OPTIONS", url, None, None, None, None, None, None, None, true, None,
-                None, None, None, None, None, None,
+                None, None, None, None, None, None, None,
             );
         }
         let kw = ensure_kw(py, kwargs)?;
@@ -995,7 +1022,7 @@ impl Session {
         if kwargs.is_none_or(|d| d.is_empty()) {
             return Self::request(
                 slf, py, "HEAD", url, None, None, None, None, None, None, None, false, None, None,
-                None, None, None, None, None,
+                None, None, None, None, None, None,
             );
         }
         let kw = ensure_kw(py, kwargs)?;
@@ -1017,7 +1044,7 @@ impl Session {
         if kwargs.is_none_or(|d| d.is_empty()) {
             return Self::request(
                 slf, py, "POST", url, None, data, None, None, None, None, None, true, None, None,
-                None, None, None, json, None,
+                None, None, None, json, None, None,
             );
         }
         let kw = ensure_kw(py, kwargs)?;
@@ -1041,7 +1068,7 @@ impl Session {
         if kwargs.is_none_or(|d| d.is_empty()) {
             return Self::request(
                 slf, py, "PUT", url, None, data, None, None, None, None, None, true, None, None,
-                None, None, None, None, None,
+                None, None, None, None, None, None,
             );
         }
         let kw = ensure_kw(py, kwargs)?;
@@ -1062,7 +1089,7 @@ impl Session {
         if kwargs.is_none_or(|d| d.is_empty()) {
             return Self::request(
                 slf, py, "PATCH", url, None, data, None, None, None, None, None, true, None, None,
-                None, None, None, None, None,
+                None, None, None, None, None, None,
             );
         }
         let kw = ensure_kw(py, kwargs)?;
@@ -1082,7 +1109,7 @@ impl Session {
         if kwargs.is_none_or(|d| d.is_empty()) {
             return Self::request(
                 slf, py, "DELETE", url, None, None, None, None, None, None, None, true, None, None,
-                None, None, None, None, None,
+                None, None, None, None, None, None,
             );
         }
         let kw = ensure_kw(py, kwargs)?;
@@ -1100,7 +1127,7 @@ impl Session {
         if kwargs.is_none_or(|d| d.is_empty()) {
             return Self::request(
                 slf, py, method, url, None, None, None, None, None, None, None, true, None, None,
-                None, None, None, None, Some(true),
+                None, None, None, None, Some(true), None,
             );
         }
         let kw = ensure_kw(py, kwargs)?;
@@ -1118,7 +1145,7 @@ impl Session {
         if kwargs.is_none_or(|d| d.is_empty()) {
             return Self::request(
                 slf, py, "GET", url, None, None, None, None, None, None, None, true, None, None,
-                None, None, None, None, Some(true),
+                None, None, None, None, Some(true), None,
             );
         }
         let kw = ensure_kw(py, kwargs)?;
@@ -1139,7 +1166,7 @@ impl Session {
         if kwargs.is_none_or(|d| d.is_empty()) {
             return Self::request(
                 slf, py, "OPTIONS", url, None, None, None, None, None, None, None, true, None,
-                None, None, None, None, None, Some(true),
+                None, None, None, None, None, Some(true), None,
             );
         }
         let kw = ensure_kw(py, kwargs)?;
@@ -1160,7 +1187,7 @@ impl Session {
         if kwargs.is_none_or(|d| d.is_empty()) {
             return Self::request(
                 slf, py, "HEAD", url, None, None, None, None, None, None, None, false, None, None,
-                None, None, None, None, Some(true),
+                None, None, None, None, Some(true), None,
             );
         }
         let kw = ensure_kw(py, kwargs)?;
@@ -1183,7 +1210,7 @@ impl Session {
         if kwargs.is_none_or(|d| d.is_empty()) {
             return Self::request(
                 slf, py, "POST", url, None, data, None, None, None, None, None, true, None, None,
-                None, None, None, json, Some(true),
+                None, None, None, json, Some(true), None,
             );
         }
         let kw = ensure_kw(py, kwargs)?;
@@ -1208,7 +1235,7 @@ impl Session {
         if kwargs.is_none_or(|d| d.is_empty()) {
             return Self::request(
                 slf, py, "PUT", url, None, data, None, None, None, None, None, true, None, None,
-                None, None, None, None, Some(true),
+                None, None, None, None, Some(true), None,
             );
         }
         let kw = ensure_kw(py, kwargs)?;
@@ -1230,7 +1257,7 @@ impl Session {
         if kwargs.is_none_or(|d| d.is_empty()) {
             return Self::request(
                 slf, py, "PATCH", url, None, data, None, None, None, None, None, true, None, None,
-                None, None, None, None, Some(true),
+                None, None, None, None, Some(true), None,
             );
         }
         let kw = ensure_kw(py, kwargs)?;
@@ -1251,12 +1278,495 @@ impl Session {
         if kwargs.is_none_or(|d| d.is_empty()) {
             return Self::request(
                 slf, py, "DELETE", url, None, None, None, None, None, None, None, true, None, None,
-                None, None, None, None, Some(true),
+                None, None, None, None, Some(true), None,
             );
         }
         let kw = ensure_kw(py, kwargs)?;
         kw.set_item("auto_async", true)?;
         call_request_kw(slf, "DELETE", url, &kw)
+    }
+
+    #[pyo3(signature = (
+        url,
+        path,
+        *,
+        resume=false,
+        headers=None,
+        params=None,
+        auth=None,
+        cookies=None,
+        timeout=None,
+        allow_redirects=true,
+        proxies=None,
+        verify=None,
+        cert=None,
+        on_progress=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn download(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        url: &str,
+        path: &Bound<'_, PyAny>,
+        resume: bool,
+        headers: Option<&Bound<'_, PyAny>>,
+        params: Option<&Bound<'_, PyAny>>,
+        auth: Option<&Bound<'_, PyAny>>,
+        cookies: Option<&Bound<'_, PyAny>>,
+        timeout: Option<&Bound<'_, PyAny>>,
+        allow_redirects: bool,
+        proxies: Option<&Bound<'_, PyAny>>,
+        verify: Option<&Bound<'_, PyAny>>,
+        cert: Option<&Bound<'_, PyAny>>,
+        on_progress: Option<Py<PyAny>>,
+    ) -> PyResult<crate::client::DownloadResult> {
+        let path_str = path.str()?.to_cow()?.into_owned();
+        let s = slf.borrow();
+        let eff_auth_py: Py<PyAny> = match auth {
+            Some(a) if !a.is_none() => a.clone().unbind(),
+            _ => s.auth.clone_ref(py),
+        };
+        let mut auth_pair = extract_basic_auth_pair(py, eff_auth_py.bind(py))?;
+        if s.trust_env && auth_pair.is_none() {
+            auth_pair = get_netrc_auth_opt(py, url);
+        }
+        let mut eff_verify = match verify {
+            Some(v) if !v.is_none() => v.clone().unbind(),
+            _ => s.verify.clone_ref(py),
+        };
+        if s.trust_env
+            && let Ok(true) = eff_verify.bind(py).extract::<bool>()
+            && let Some(env_ca) = env_ca_bundle()
+        {
+            eff_verify = env_ca.into_pyobject(py)?.into_any().unbind();
+        }
+        let has_req_proxies =
+            proxies.is_some_and(|p| !p.is_none() && p.is_truthy().unwrap_or(false));
+        let target_proxies = if has_req_proxies
+            || !s.proxies.bind(py).is_empty()
+            || (s.trust_env && has_proxy_env())
+        {
+            let merged = resolve_proxies(proxies, Some(s.proxies.bind(py).as_any()), url, s.trust_env)?;
+            normalize_target_proxies(py, url, Some(merged))?
+        } else {
+            None
+        };
+        let cookie_hdr = resolve_cookie_header(py, &s.cookies, cookies, url)?;
+        let (connect_timeout, read_timeout) = match timeout {
+            Some(t) => split_timeout(t)?,
+            None => (None, None),
+        };
+        let session_hdrs = extract_session_headers(py, &s.headers)?;
+        let sess_params = if s.params.bind(py).is_empty() {
+            None
+        } else {
+            Some(s.params.clone_ref(py))
+        };
+        let eff_cert = match cert {
+            Some(c) if !c.is_none() => Some(c.clone().unbind()),
+            _ if !s.cert.is_none(py) => Some(s.cert.clone_ref(py)),
+            _ => None,
+        };
+        let client = s._client.clone_ref(py);
+        let max_redirects = s.max_redirects;
+        drop(s);
+
+        client.bind(py).borrow().download_sync(
+            py,
+            url,
+            path_str,
+            resume,
+            Some(session_hdrs.bind(py)),
+            headers,
+            sess_params.as_ref().map(|p| p.bind(py).as_any()),
+            params,
+            auth_pair,
+            cookie_hdr,
+            connect_timeout,
+            read_timeout,
+            allow_redirects,
+            max_redirects,
+            Some(eff_verify.bind(py)),
+            target_proxies.as_ref(),
+            eff_cert.as_ref().map(|c| c.bind(py)),
+            None,
+            on_progress,
+        )
+    }
+
+    #[pyo3(signature = (
+        url,
+        path,
+        *,
+        resume=false,
+        headers=None,
+        params=None,
+        auth=None,
+        cookies=None,
+        timeout=None,
+        allow_redirects=true,
+        proxies=None,
+        verify=None,
+        cert=None,
+        on_progress=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn adownload(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        url: &str,
+        path: &Bound<'_, PyAny>,
+        resume: bool,
+        headers: Option<&Bound<'_, PyAny>>,
+        params: Option<&Bound<'_, PyAny>>,
+        auth: Option<&Bound<'_, PyAny>>,
+        cookies: Option<&Bound<'_, PyAny>>,
+        timeout: Option<&Bound<'_, PyAny>>,
+        allow_redirects: bool,
+        proxies: Option<&Bound<'_, PyAny>>,
+        verify: Option<&Bound<'_, PyAny>>,
+        cert: Option<&Bound<'_, PyAny>>,
+        on_progress: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let path_str = path.str()?.to_cow()?.into_owned();
+        let s = slf.borrow();
+        let eff_auth_py: Py<PyAny> = match auth {
+            Some(a) if !a.is_none() => a.clone().unbind(),
+            _ => s.auth.clone_ref(py),
+        };
+        let mut auth_pair = extract_basic_auth_pair(py, eff_auth_py.bind(py))?;
+        if s.trust_env && auth_pair.is_none() {
+            auth_pair = get_netrc_auth_opt(py, url);
+        }
+        let mut eff_verify = match verify {
+            Some(v) if !v.is_none() => v.clone().unbind(),
+            _ => s.verify.clone_ref(py),
+        };
+        if s.trust_env
+            && let Ok(true) = eff_verify.bind(py).extract::<bool>()
+            && let Some(env_ca) = env_ca_bundle()
+        {
+            eff_verify = env_ca.into_pyobject(py)?.into_any().unbind();
+        }
+        let has_req_proxies =
+            proxies.is_some_and(|p| !p.is_none() && p.is_truthy().unwrap_or(false));
+        let target_proxies = if has_req_proxies
+            || !s.proxies.bind(py).is_empty()
+            || (s.trust_env && has_proxy_env())
+        {
+            let merged = resolve_proxies(proxies, Some(s.proxies.bind(py).as_any()), url, s.trust_env)?;
+            normalize_target_proxies(py, url, Some(merged))?
+        } else {
+            None
+        };
+        let cookie_hdr = resolve_cookie_header(py, &s.cookies, cookies, url)?;
+        let (connect_timeout, read_timeout) = match timeout {
+            Some(t) => split_timeout(t)?,
+            None => (None, None),
+        };
+        let session_hdrs = extract_session_headers(py, &s.headers)?;
+        let sess_params = if s.params.bind(py).is_empty() {
+            None
+        } else {
+            Some(s.params.clone_ref(py))
+        };
+        let eff_cert = match cert {
+            Some(c) if !c.is_none() => Some(c.clone().unbind()),
+            _ if !s.cert.is_none(py) => Some(s.cert.clone_ref(py)),
+            _ => None,
+        };
+        let client = s._client.clone_ref(py);
+        let max_redirects = s.max_redirects;
+        drop(s);
+
+        client.bind(py).borrow().download_async(
+            py,
+            url,
+            path_str,
+            resume,
+            Some(session_hdrs.bind(py)),
+            headers,
+            sess_params.as_ref().map(|p| p.bind(py).as_any()),
+            params,
+            auth_pair,
+            cookie_hdr,
+            connect_timeout,
+            read_timeout,
+            allow_redirects,
+            max_redirects,
+            Some(eff_verify.bind(py)),
+            target_proxies.as_ref(),
+            eff_cert.as_ref().map(|c| c.bind(py)),
+            None,
+            on_progress,
+        )
+    }
+
+    #[pyo3(signature = (
+        urls,
+        *,
+        method="GET",
+        headers=None,
+        params=None,
+        auth=None,
+        cookies=None,
+        timeout=None,
+        allow_redirects=true,
+        proxies=None,
+        verify=None,
+        cert=None,
+        concurrency=None,
+        cache_ttl=None,
+        return_exceptions=false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_many(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        urls: Vec<String>,
+        method: &str,
+        headers: Option<&Bound<'_, PyAny>>,
+        params: Option<&Bound<'_, PyAny>>,
+        auth: Option<&Bound<'_, PyAny>>,
+        cookies: Option<&Bound<'_, PyAny>>,
+        timeout: Option<&Bound<'_, PyAny>>,
+        allow_redirects: bool,
+        proxies: Option<&Bound<'_, PyAny>>,
+        verify: Option<&Bound<'_, PyAny>>,
+        cert: Option<&Bound<'_, PyAny>>,
+        concurrency: Option<usize>,
+        cache_ttl: Option<f64>,
+        return_exceptions: bool,
+    ) -> PyResult<Py<PyList>> {
+        if urls.is_empty() {
+            return Ok(PyList::empty(py).unbind());
+        }
+        let s = slf.borrow();
+        let eff_auth_py: Py<PyAny> = match auth {
+            Some(a) if !a.is_none() => a.clone().unbind(),
+            _ => s.auth.clone_ref(py),
+        };
+        let auth_pair = extract_basic_auth_pair(py, eff_auth_py.bind(py))?;
+        let mut eff_verify = match verify {
+            Some(v) if !v.is_none() => v.clone().unbind(),
+            _ => s.verify.clone_ref(py),
+        };
+        if s.trust_env
+            && let Ok(true) = eff_verify.bind(py).extract::<bool>()
+            && let Some(env_ca) = env_ca_bundle()
+        {
+            eff_verify = env_ca.into_pyobject(py)?.into_any().unbind();
+        }
+        let first_url = &urls[0];
+        let has_req_proxies =
+            proxies.is_some_and(|p| !p.is_none() && p.is_truthy().unwrap_or(false));
+        let target_proxies = if has_req_proxies
+            || !s.proxies.bind(py).is_empty()
+            || (s.trust_env && has_proxy_env())
+        {
+            let merged = resolve_proxies(
+                proxies,
+                Some(s.proxies.bind(py).as_any()),
+                first_url,
+                s.trust_env,
+            )?;
+            normalize_target_proxies(py, first_url, Some(merged))?
+        } else {
+            None
+        };
+        let cookie_hdr = resolve_cookie_header(py, &s.cookies, cookies, first_url)?;
+        let (connect_timeout, read_timeout) = match timeout {
+            Some(t) => split_timeout(t)?,
+            None => (None, None),
+        };
+        let session_hdrs = extract_session_headers(py, &s.headers)?;
+        let sess_params = if s.params.bind(py).is_empty() {
+            None
+        } else {
+            Some(s.params.clone_ref(py))
+        };
+        let eff_cert = match cert {
+            Some(c) if !c.is_none() => Some(c.clone().unbind()),
+            _ if !s.cert.is_none(py) => Some(s.cert.clone_ref(py)),
+            _ => None,
+        };
+        let eff_cache_ttl = cache_ttl.or(s.cache_ttl);
+        let client = s._client.clone_ref(py);
+        let max_redirects = s.max_redirects;
+        drop(s);
+
+        let batch_res = client.bind(py).borrow().batch_fast_sync(
+            py,
+            method,
+            &urls,
+            Some(session_hdrs.bind(py)),
+            headers,
+            sess_params.as_ref().map(|p| p.bind(py).as_any()),
+            params,
+            auth_pair,
+            cookie_hdr,
+            connect_timeout,
+            read_timeout,
+            allow_redirects,
+            max_redirects,
+            Some(eff_verify.bind(py)),
+            target_proxies.as_ref(),
+            eff_cert.as_ref().map(|c| c.bind(py)),
+            None,
+            concurrency,
+            eff_cache_ttl,
+            return_exceptions,
+        )?;
+
+        let method_upper = if method.bytes().all(|b| !b.is_ascii_lowercase()) {
+            method.to_owned()
+        } else {
+            method.to_ascii_uppercase()
+        };
+        let mut py_items: Vec<Py<PyAny>> = Vec::with_capacity(batch_res.len());
+        for (res, url) in batch_res.into_iter().zip(urls) {
+            match res {
+                Ok(native) => {
+                    let native_py = Py::new(py, native)?;
+                    let resp = Response::from_fast(
+                        native_py.clone_ref(py),
+                        Some(slf.clone().into_any().unbind()),
+                        method_upper.clone(),
+                        url,
+                        true,
+                    );
+                    if native_py.bind(py).borrow().has_set_cookies(py)? {
+                        resp.sync_session_cookies_inner(py)?;
+                    }
+                    py_items.push(Py::new(py, resp)?.into_any());
+                }
+                Err(e) => {
+                    let py_err = e.into_py_err(py);
+                    py_items.push(py_err.into_value(py).into_any());
+                }
+            }
+        }
+        Ok(PyList::new(py, py_items)?.unbind())
+    }
+
+    #[pyo3(signature = (
+        urls,
+        *,
+        method="GET",
+        headers=None,
+        params=None,
+        auth=None,
+        cookies=None,
+        timeout=None,
+        allow_redirects=true,
+        proxies=None,
+        verify=None,
+        cert=None,
+        concurrency=None,
+        cache_ttl=None,
+        return_exceptions=false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn aget_many(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        urls: Vec<String>,
+        method: &str,
+        headers: Option<&Bound<'_, PyAny>>,
+        params: Option<&Bound<'_, PyAny>>,
+        auth: Option<&Bound<'_, PyAny>>,
+        cookies: Option<&Bound<'_, PyAny>>,
+        timeout: Option<&Bound<'_, PyAny>>,
+        allow_redirects: bool,
+        proxies: Option<&Bound<'_, PyAny>>,
+        verify: Option<&Bound<'_, PyAny>>,
+        cert: Option<&Bound<'_, PyAny>>,
+        concurrency: Option<usize>,
+        cache_ttl: Option<f64>,
+        return_exceptions: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let s = slf.borrow();
+        let eff_auth_py: Py<PyAny> = match auth {
+            Some(a) if !a.is_none() => a.clone().unbind(),
+            _ => s.auth.clone_ref(py),
+        };
+        let auth_pair = extract_basic_auth_pair(py, eff_auth_py.bind(py))?;
+        let mut eff_verify = match verify {
+            Some(v) if !v.is_none() => v.clone().unbind(),
+            _ => s.verify.clone_ref(py),
+        };
+        if s.trust_env
+            && let Ok(true) = eff_verify.bind(py).extract::<bool>()
+            && let Some(env_ca) = env_ca_bundle()
+        {
+            eff_verify = env_ca.into_pyobject(py)?.into_any().unbind();
+        }
+        let first_url = urls.first().map(String::as_str).unwrap_or("");
+        let has_req_proxies =
+            proxies.is_some_and(|p| !p.is_none() && p.is_truthy().unwrap_or(false));
+        let target_proxies = if !urls.is_empty()
+            && (has_req_proxies
+                || !s.proxies.bind(py).is_empty()
+                || (s.trust_env && has_proxy_env()))
+        {
+            let merged = resolve_proxies(
+                proxies,
+                Some(s.proxies.bind(py).as_any()),
+                first_url,
+                s.trust_env,
+            )?;
+            normalize_target_proxies(py, first_url, Some(merged))?
+        } else {
+            None
+        };
+        let cookie_hdr = if urls.is_empty() {
+            None
+        } else {
+            resolve_cookie_header(py, &s.cookies, cookies, first_url)?
+        };
+        let (connect_timeout, read_timeout) = match timeout {
+            Some(t) => split_timeout(t)?,
+            None => (None, None),
+        };
+        let session_hdrs = extract_session_headers(py, &s.headers)?;
+        let sess_params = if s.params.bind(py).is_empty() {
+            None
+        } else {
+            Some(s.params.clone_ref(py))
+        };
+        let eff_cert = match cert {
+            Some(c) if !c.is_none() => Some(c.clone().unbind()),
+            _ if !s.cert.is_none(py) => Some(s.cert.clone_ref(py)),
+            _ => None,
+        };
+        let eff_cache_ttl = cache_ttl.or(s.cache_ttl);
+        let client = s._client.clone_ref(py);
+        let max_redirects = s.max_redirects;
+        drop(s);
+
+        client.bind(py).borrow().batch_fast_async(
+            py,
+            slf.clone().into_any().unbind(),
+            method,
+            urls,
+            Some(session_hdrs.bind(py)),
+            headers,
+            sess_params.as_ref().map(|p| p.bind(py).as_any()),
+            params,
+            auth_pair,
+            cookie_hdr,
+            connect_timeout,
+            read_timeout,
+            allow_redirects,
+            max_redirects,
+            Some(eff_verify.bind(py)),
+            target_proxies.as_ref(),
+            eff_cert.as_ref().map(|c| c.bind(py)),
+            None,
+            concurrency,
+            eff_cache_ttl,
+            return_exceptions,
+        )
     }
 
     pub fn close(&self, py: Python<'_>) -> PyResult<()> {
@@ -1268,6 +1778,46 @@ impl Session {
         }
         Ok(())
     }
+}
+
+fn extract_session_headers(py: Python<'_>, headers: &Py<PyAny>) -> PyResult<Py<CaseInsensitiveDict>> {
+    if let Ok(cid) = headers.bind(py).cast::<CaseInsensitiveDict>() {
+        Ok(cid.clone().unbind())
+    } else {
+        Py::new(py, CaseInsensitiveDict::new(py, Some(headers.bind(py)), None)?)
+    }
+}
+
+fn resolve_cookie_header(
+    py: Python<'_>,
+    sess_cookies: &Py<PyAny>,
+    req_cookies: Option<&Bound<'_, PyAny>>,
+    url: &str,
+) -> PyResult<Option<String>> {
+    let has_req_cookies =
+        req_cookies.is_some_and(|c| !c.is_none() && c.is_truthy().unwrap_or(false));
+    let has_sess_cookies = match sess_cookies.bind(py).getattr(pyo3::intern!(py, "_cookies")) {
+        Ok(inner) => match inner.cast::<PyDict>() {
+            Ok(d) => !d.is_empty(),
+            Err(_) => sess_cookies.bind(py).len().unwrap_or(0) > 0,
+        },
+        Err(_) => sess_cookies.bind(py).len().unwrap_or(0) > 0,
+    };
+    if !has_req_cookies && !has_sess_cookies {
+        return Ok(None);
+    }
+    let cookies_mod = py.import("rrequests.cookies")?;
+    let jar = if has_req_cookies {
+        let jar_cls = cookies_mod.getattr("RequestsCookieJar")?;
+        let base =
+            cookies_mod.call_method1("merge_cookies", (jar_cls.call0()?, sess_cookies.bind(py)))?;
+        cookies_mod.call_method1("merge_cookies", (base, req_cookies.unwrap()))?
+    } else {
+        sess_cookies.bind(py).clone()
+    };
+    cookies_mod
+        .call_method1("build_cookie_header", (jar, url))?
+        .extract()
 }
 
 fn ensure_kw<'py>(py: Python<'py>, kwargs: Option<&Bound<'py, PyDict>>) -> PyResult<Bound<'py, PyDict>> {
@@ -1293,9 +1843,13 @@ pub struct AsyncSession;
 #[pymethods]
 impl AsyncSession {
     #[new]
-    #[pyo3(signature = (*, _client=None))]
-    fn new(py: Python<'_>, _client: Option<Py<NativeClient>>) -> PyResult<PyClassInitializer<Self>> {
-        Ok(PyClassInitializer::from(Session::new(py, Some(true), _client)?).add_subclass(Self))
+    #[pyo3(signature = (*, cache_ttl=None, _client=None))]
+    fn new(
+        py: Python<'_>,
+        cache_ttl: Option<f64>,
+        _client: Option<Py<NativeClient>>,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        Ok(PyClassInitializer::from(Session::new(py, Some(true), cache_ttl, _client)?).add_subclass(Self))
     }
 }
 
@@ -1319,6 +1873,7 @@ impl AsyncSession {
     json=None,
     *,
     auto_async=None,
+    cache_ttl=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn api_request(
@@ -1340,6 +1895,7 @@ pub fn api_request(
     cert: Option<&Bound<'_, PyAny>>,
     json: Option<&Bound<'_, PyAny>>,
     auto_async: Option<bool>,
+    cache_ttl: Option<f64>,
 ) -> PyResult<Py<Response>> {
     let mut auth_pair = match auth {
         Some(a) => extract_basic_auth_pair(py, a)?,
@@ -1405,20 +1961,26 @@ pub fn api_request(
             cert,
             None,
             use_auto_async,
+            cache_ttl,
         )?;
 
         let native_py = Py::new(py, native)?;
+        let fast_method = if method.bytes().all(|b| !b.is_ascii_lowercase()) {
+            method.to_owned()
+        } else {
+            method.to_ascii_uppercase()
+        };
         let resp = Response::from_fast(
             native_py,
             None,
-            method.to_ascii_uppercase(),
+            fast_method,
             url.to_owned(),
             !use_auto_async,
         );
         return Py::new(py, resp);
     }
 
-    let sess = Py::new(py, Session::new(py, None, Some(shared_client(py)?))?)?;
+    let sess = Py::new(py, Session::new(py, None, cache_ttl, Some(shared_client(py)?))?)?;
     let res = Session::request(
         sess.bind(py),
         py,
@@ -1439,6 +2001,122 @@ pub fn api_request(
         cert,
         json,
         auto_async,
+        cache_ttl,
+    );
+    let _ = sess.bind(py).borrow().close(py);
+    res
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    url,
+    path,
+    *,
+    resume=false,
+    headers=None,
+    params=None,
+    auth=None,
+    cookies=None,
+    timeout=None,
+    allow_redirects=true,
+    proxies=None,
+    verify=None,
+    cert=None,
+    on_progress=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn api_download(
+    py: Python<'_>,
+    url: &str,
+    path: &Bound<'_, PyAny>,
+    resume: bool,
+    headers: Option<&Bound<'_, PyAny>>,
+    params: Option<&Bound<'_, PyAny>>,
+    auth: Option<&Bound<'_, PyAny>>,
+    cookies: Option<&Bound<'_, PyAny>>,
+    timeout: Option<&Bound<'_, PyAny>>,
+    allow_redirects: bool,
+    proxies: Option<&Bound<'_, PyAny>>,
+    verify: Option<&Bound<'_, PyAny>>,
+    cert: Option<&Bound<'_, PyAny>>,
+    on_progress: Option<Py<PyAny>>,
+) -> PyResult<crate::client::DownloadResult> {
+    let sess = Py::new(py, Session::new(py, None, None, Some(shared_client(py)?))?)?;
+    let res = Session::download(
+        sess.bind(py),
+        py,
+        url,
+        path,
+        resume,
+        headers,
+        params,
+        auth,
+        cookies,
+        timeout,
+        allow_redirects,
+        proxies,
+        verify,
+        cert,
+        on_progress,
+    );
+    let _ = sess.bind(py).borrow().close(py);
+    res
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    urls,
+    *,
+    method="GET",
+    headers=None,
+    params=None,
+    auth=None,
+    cookies=None,
+    timeout=None,
+    allow_redirects=true,
+    proxies=None,
+    verify=None,
+    cert=None,
+    concurrency=None,
+    cache_ttl=None,
+    return_exceptions=false,
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn api_get_many(
+    py: Python<'_>,
+    urls: Vec<String>,
+    method: &str,
+    headers: Option<&Bound<'_, PyAny>>,
+    params: Option<&Bound<'_, PyAny>>,
+    auth: Option<&Bound<'_, PyAny>>,
+    cookies: Option<&Bound<'_, PyAny>>,
+    timeout: Option<&Bound<'_, PyAny>>,
+    allow_redirects: bool,
+    proxies: Option<&Bound<'_, PyAny>>,
+    verify: Option<&Bound<'_, PyAny>>,
+    cert: Option<&Bound<'_, PyAny>>,
+    concurrency: Option<usize>,
+    cache_ttl: Option<f64>,
+    return_exceptions: bool,
+) -> PyResult<Py<PyList>> {
+    let sess = Py::new(py, Session::new(py, None, cache_ttl, Some(shared_client(py)?))?)?;
+    let res = Session::get_many(
+        sess.bind(py),
+        py,
+        urls,
+        method,
+        headers,
+        params,
+        auth,
+        cookies,
+        timeout,
+        allow_redirects,
+        proxies,
+        verify,
+        cert,
+        concurrency,
+        cache_ttl,
+        return_exceptions,
     );
     let _ = sess.bind(py).borrow().close(py);
     res

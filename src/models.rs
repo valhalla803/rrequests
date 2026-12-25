@@ -968,6 +968,14 @@ impl Response {
         Self::ensure_resolved_sync(slf, py, false)
     }
 
+    pub fn ensure_resolved_sync_pub(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        run_hooks: bool,
+    ) -> PyResult<()> {
+        Self::ensure_resolved_sync(slf, py, run_hooks)
+    }
+
     fn ensure_resolved_sync(slf: &Bound<'_, Self>, py: Python<'_>, run_hooks: bool) -> PyResult<()> {
         let (need, native_opt) = {
             let r = slf.borrow();
@@ -1241,6 +1249,16 @@ impl Response {
         match &self._native {
             None => true,
             Some(n) => n.bind(py).borrow().is_ready(),
+        }
+    }
+
+    #[getter]
+    fn from_cache(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<bool> {
+        Self::ensure_resolved_sync(slf, py, true)?;
+        let r = slf.borrow();
+        match &r._native {
+            Some(n) => n.bind(py).borrow().from_cache(py),
+            None => Ok(false),
         }
     }
 

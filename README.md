@@ -57,6 +57,9 @@ Python's `requests` library set the gold standard for developer ergonomics, but 
 | **Modern HTTP & TLS** | Pooled HTTP/1.1 & HTTP/2 via `reqwest` + `hyper`, `rustls` TLS (no OpenSSL), `TCP_NODELAY`, automatic `gzip`/`brotli`/`deflate` decompression. |
 | **Rust-Side Retries** | `HTTPAdapter(max_retries=...)` accepts `int`, `rrequests.Retry`, or `urllib3.util.retry.Retry` with exponential backoff and `Retry-After` executed in Tokio. |
 | **Streaming Uploads & Downloads** | Backpressured chunked uploads (`data=generator()`), streaming downloads (`iter_content`, `iter_lines`, `aiter_content`, `aiter_lines`), and file-like `r.raw` (`shutil.copyfileobj`). |
+| **Zero-Copy Streaming Downloads** | `rrequests.download(url, path, resume=True)` and `s.adownload(...)` stream directly from socket to disk in Rust (`tokio::fs::BufWriter`) with Range/206 resume and zero Python RAM overhead. |
+| **Native Rust Batch Execution** | `s.get_many(urls, concurrency=64)` and `await s.aget_many(urls)` run entire URL batches concurrently on Tokio with a single GIL release, preserving order. |
+| **Built-in HTTP Cache (`cache_ttl` + `ETag`)** | Opt-in in-memory Rust cache (`Session(cache_ttl=60)`) with automatic `If-None-Match` / `If-Modified-Since` `304 Not Modified` revalidation, `r.from_cache`, and `s.clear_cache()`. |
 | **Full Auth & Proxy Support** | Basic, Proxy, sync & async Digest (MD5/SHA-1/SHA-256/SHA-512), `.netrc`, URL-embedded credentials, per-host proxies (`http://host`), SOCKS5, and CIDR `no_proxy` matching. |
 | **Cross-Platform Wheels** | Automated CI builds for Python `3.9–3.14` (`abi3`) across 16+ targets: Linux (`x86_64`, `i686`, `aarch64`, `armv7`), musllinux, Windows (`x64`, `x86`, `aarch64`), macOS (`x86_64`, `aarch64`), and Android (Termux & Pydroid 3, 32-bit & 64-bit). |
 
@@ -70,41 +73,44 @@ Measured locally via `python benchmarks/bench.py` (`Linux x86_64`, `Python 3.12.
 
 | Client | Total Time | Throughput | vs `requests` |
 | :--- | ---: | ---: | ---: |
-| **`rrequests.Session`** | **139.6 ms** | **3,581 req/s** | **3.65x faster** |
-| `urllib3.PoolManager` | 263.1 ms | 1,900 req/s | 1.94x faster |
-| `httpx.Client` | 428.9 ms | 1,166 req/s | 1.19x faster |
-| `requests.Session` | 509.8 ms | 981 req/s | 1.00x (baseline) |
+| **`rrequests.Session(cache_ttl=60)`** | **17.6 ms** | **28,353 req/s** | **31.72x faster** |
+| **`rrequests.Session`** | **160.3 ms** | **3,119 req/s** | **3.49x faster** |
+| `urllib3.PoolManager` | 260.4 ms | 1,920 req/s | 2.15x faster |
+| `httpx.Client` | 404.0 ms | 1,238 req/s | 1.38x faster |
+| `requests.Session` | 559.4 ms | 894 req/s | 1.00x (baseline) |
 
 ### 2. Concurrent Burst (300 JSON GET)
 
 | Client | Total Time | Throughput | vs `requests` |
 | :--- | ---: | ---: | ---: |
-| **`rrequests.Session(auto_async=True)`** | **46.6 ms** | **6,432 req/s** | **6.61x faster** |
-| **`rrequests.AsyncSession`** | **61.1 ms** | **4,909 req/s** | **5.05x faster** |
-| `aiohttp.ClientSession` | 124.0 ms | 2,419 req/s | 2.49x faster |
-| `requests.Session` (sync) | 308.4 ms | 973 req/s | 1.00x (baseline) |
-| `httpx.AsyncClient` | 3,390.5 ms | 88 req/s | 0.09x |
+| **`rrequests.AsyncSession` (`gather`)** | **19.0 ms** | **15,802 req/s** | **16.22x faster** |
+| **`rrequests.Session.get_many()`** | **37.9 ms** | **7,907 req/s** | **8.12x faster** |
+| **`rrequests.Session(auto_async=True)`** | **56.2 ms** | **5,337 req/s** | **5.48x faster** |
+| `aiohttp.ClientSession` | 135.3 ms | 2,217 req/s | 2.28x faster |
+| `requests.Session` (sync) | 308.0 ms | 974 req/s | 1.00x (baseline) |
+| `httpx.AsyncClient` | 3,576.8 ms | 84 req/s | 0.09x |
 
 ### 3. Real-World I/O Latency (60 × 50 ms API Requests)
 
 | Client | Total Time | vs `requests` |
 | :--- | ---: | ---: |
-| **`rrequests.Session(auto_async=True)`** (sync code, concurrent Rust) | **59.6 ms** | **53.50x faster** |
-| **`rrequests.AsyncSession`** (manual `async`/`await`) | **68.6 ms** | **46.51x faster** |
-| `aiohttp.ClientSession` | 78.9 ms | 40.41x faster |
-| `httpx.AsyncClient` | 212.4 ms | 15.01x faster |
-| `requests.Session` (sync) | 3,188.2 ms | 1.00x (baseline) |
+| **`rrequests.AsyncSession`** (manual `async`/`await`) | **57.7 ms** | **55.83x faster** |
+| **`rrequests.Session(auto_async=True)`** (sync code, concurrent Rust) | **58.2 ms** | **55.35x faster** |
+| **`rrequests.Session.get_many()`** (native Rust batch) | **61.8 ms** | **52.13x faster** |
+| `aiohttp.ClientSession` | 84.6 ms | 38.04x faster |
+| `httpx.AsyncClient` | 228.7 ms | 14.08x faster |
+| `requests.Session` (sync) | 3,219.1 ms | 1.00x (baseline) |
 
 ### 4. Large JSON Round-Trip (100 × ~35 KB POST + JSON Parse)
 
 | Client | Total Time | vs `requests` |
 | :--- | ---: | ---: |
-| **`rrequests.Session` (sync)** | **146.7 ms** | **1.75x faster** |
-| **`rrequests.Session(auto_async=True)`** | **179.6 ms** | **1.43x faster** |
-| `urllib3.PoolManager` | 217.5 ms | 1.18x faster |
-| `aiohttp.ClientSession` (concurrent) | 239.7 ms | 1.07x faster |
-| `httpx.Client` (sync) | 253.7 ms | 1.01x faster |
-| `requests.Session` (sync) | 256.3 ms | 1.00x (baseline) |
+| **`rrequests.Session` (sync)** | **142.9 ms** | **1.85x faster** |
+| **`rrequests.Session(auto_async=True)`** | **143.1 ms** | **1.85x faster** |
+| `urllib3.PoolManager` | 204.6 ms | 1.30x faster |
+| `httpx.Client` (sync) | 252.7 ms | 1.05x faster |
+| `requests.Session` (sync) | 264.9 ms | 1.00x (baseline) |
+| `aiohttp.ClientSession` (concurrent) | 282.2 ms | 0.94x |
 
 > Run `python benchmarks/bench.py` after `maturin develop --release` to reproduce on your machine (automatically builds and starts `benchmarks/server`).
 
@@ -261,17 +267,42 @@ with rrequests.Session() as s:
             shutil.copyfileobj(dl.raw, f)
 ```
 
+### 6. Zero-Copy Downloads, Native Batch (`get_many`) & HTTP Cache
+
+```python
+import rrequests
+
+# 1. Zero-copy file download directly in Rust (supports resume=True and progress callback)
+res = rrequests.download(
+    "https://example.com/archive.zip",
+    "archive.zip",
+    resume=True,
+    on_progress=lambda written, total: print(f"{written}/{total}"),
+)
+print(res.bytes_written, res.resumed)
+
+# 2. Native Rust batch execution (single GIL release, preserves URL order)
+urls = [f"https://httpbin.org/get?i={i}" for i in range(50)]
+responses = rrequests.get_many(urls, concurrency=32, return_exceptions=True)
+
+# 3. Built-in HTTP cache with TTL + automatic ETag / Last-Modified 304 revalidation
+with rrequests.Session(cache_ttl=60.0) as s:
+    r1 = s.get("https://httpbin.org/etag/v1")   # r1.from_cache == False
+    r2 = s.get("https://httpbin.org/etag/v1")   # r2.from_cache == True (~17 ms / 500 req)
+    s.clear_cache()
+```
+
 ---
 
 ## How `auto_async` Works
 
 When `auto_async` is enabled:
 
-1. Calling `s.get(url)` builds the request spec in Rust and spawns the HTTP task onto a global multi-threaded Tokio runtime, bounded by a semaphore (`set_max_concurrency`).
-2. It returns a native Rust `Response` handle immediately (in microseconds), holding a `tokio::sync::watch::Receiver` slot.
+1. Calling `s.get(url)` builds the request spec in Rust and spawns the HTTP task onto a global multi-threaded Tokio runtime, bounded by a lock-free semaphore (`set_max_concurrency`).
+2. It returns a native Rust `Response` handle immediately (in microseconds), holding a lock-free `OnceLock + Notify` response slot.
 3. While Python continues launching more requests or running CPU work, Tokio executes all network I/O, TLS handshakes, redirects, retries, and decompression concurrently on background Rust threads.
-4. The first time your code reads `r.status_code`, `r.json()`, `r.text`, `r.headers`, or calls `rrequests.wait(resps)`, Rust releases the Python GIL and waits on the watch channel until the response arrives.
-5. Inside `asyncio`, `await r` attaches a non-blocking bridge directly to the running event loop via `call_soon_threadsafe`.
+4. The first time your code reads `r.status_code`, `r.json()`, `r.text`, `r.headers`, or calls `rrequests.wait(resps)`, Rust releases the Python GIL and waits on the notification slot until the response arrives.
+5. Inside `asyncio`, `await rrequests.gather(*resps)` resolves the entire batch via a single Tokio task and a single `asyncio.Future`.
 
 ---
 

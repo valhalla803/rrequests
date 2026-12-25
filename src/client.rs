@@ -4,14 +4,17 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use futures_util::stream::{self, StreamExt};
 use http::header::{
-    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, LOCATION, RETRY_AFTER, SET_COOKIE,
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, ETAG, IF_MODIFIED_SINCE,
+    IF_NONE_MATCH, LAST_MODIFIED, LOCATION, RANGE, RETRY_AFTER, SET_COOKIE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use reqwest::multipart::{Form as MultipartForm, Part as MultipartPart};
 use reqwest::{Body, Certificate, Client, Identity, Proxy, redirect::Policy as RedirectPolicy};
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::errors::CoreError;
@@ -21,9 +24,51 @@ use crate::request::{
     VerifyMode, parse_and_validate_url, parse_method,
 };
 use crate::response::{BodyState, NativeResponse, ResponseData, ResponseSlot};
-use crate::runtime::{concurrency_semaphore, runtime};
+use crate::runtime::{concurrency_semaphore, ready_asyncio_future, runtime, spawn_asyncio_future};
 
 const UPLOAD_CHUNK_SIZE: usize = 65_536;
+const MAX_CACHE_ENTRIES: usize = 2048;
+
+#[derive(Clone)]
+struct CacheEntry {
+    data: Arc<ResponseData>,
+    expires_at: Instant,
+    etag: Option<HeaderValue>,
+    last_modified: Option<HeaderValue>,
+}
+
+type ResponseCache = Arc<RwLock<HashMap<(Method, String), CacheEntry>>>;
+
+#[pyclass(name = "DownloadResult", module = "rrequests._core")]
+pub struct DownloadResult {
+    #[pyo3(get)]
+    pub path: String,
+    #[pyo3(get)]
+    pub url: String,
+    #[pyo3(get)]
+    pub status_code: u16,
+    #[pyo3(get)]
+    pub bytes_written: u64,
+    #[pyo3(get)]
+    pub total_bytes: Option<u64>,
+    #[pyo3(get)]
+    pub resumed: bool,
+    #[pyo3(get)]
+    pub elapsed: f64,
+}
+
+#[pymethods]
+impl DownloadResult {
+    fn __repr__(&self) -> String {
+        format!(
+            "<DownloadResult [{}] {} bytes -> {:?}{}>",
+            self.status_code,
+            self.bytes_written,
+            self.path,
+            if self.resumed { " (resumed)" } else { "" }
+        )
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ClientKey {
@@ -37,6 +82,7 @@ struct ClientKey {
 pub struct NativeClient {
     default_client: Client,
     clients: Arc<RwLock<HashMap<ClientKey, Client>>>,
+    cache: ResponseCache,
 }
 
 #[pymethods]
@@ -54,7 +100,14 @@ impl NativeClient {
         Ok(Self {
             default_client,
             clients: Arc::new(RwLock::new(HashMap::new())),
+            cache: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    pub fn clear_cache(&self) {
+        if let Ok(mut map) = self.cache.write() {
+            map.clear();
+        }
     }
 
     #[pyo3(signature = (
@@ -199,6 +252,7 @@ impl NativeClient {
         cert = None,
         retry_policy = None,
         auto_async = false,
+        cache_ttl = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn request_fast(
@@ -225,6 +279,7 @@ impl NativeClient {
         cert: Option<&Bound<'_, PyAny>>,
         retry_policy: Option<&Bound<'_, PyDict>>,
         auto_async: bool,
+        cache_ttl: Option<f64>,
     ) -> PyResult<NativeResponse> {
         let verify_mode = extract_verify(verify)?;
         let proxy_cfg = extract_proxies(proxies)?;
@@ -234,7 +289,7 @@ impl NativeClient {
         let connect_dur = validate_opt_timeout(connect_timeout)?;
         let read_dur = validate_opt_timeout(read_timeout)?;
 
-        let spec = crate::fast_path::build_fast_request_spec(
+        let mut spec = crate::fast_path::build_fast_request_spec(
             py,
             method,
             url,
@@ -254,35 +309,69 @@ impl NativeClient {
             retry,
         )?;
 
-        let client = if verify_mode == VerifyMode::Default
-            && proxy_cfg.is_empty()
-            && client_cert.is_none()
-            && connect_dur.is_none()
-        {
-            self.default_client.clone()
-        } else {
-            let key = ClientKey {
-                verify: verify_mode,
-                proxies: proxy_cfg,
-                cert: client_cert,
-                connect_timeout_us: connect_dur.map(|d| d.as_micros().min(u64::MAX as u128) as u64),
+        let ttl_dur = cache_ttl.filter(|&t| t.is_finite() && t > 0.0).map(Duration::from_secs_f64);
+        let cacheable_req = ttl_dur.is_some()
+            && !stream
+            && matches!(spec.method, Method::GET | Method::HEAD);
+
+        let mut cache_ctx = None;
+        if cacheable_req {
+            let ttl = ttl_dur.unwrap();
+            let cache_key = (spec.method.clone(), spec.url.as_str().to_owned());
+            let stale_entry = {
+                let guard = self.cache.read().expect("cache lock poisoned");
+                if let Some(entry) = guard.get(&cache_key) {
+                    if Instant::now() < entry.expires_at {
+                        return Ok(NativeResponse::from_data(entry.data.clone()));
+                    }
+                    Some(entry.clone())
+                } else {
+                    None
+                }
             };
-            self.get_or_build_client(&key)
-                .map_err(|e| e.into_py_err(py))?
-        };
+            if let Some(ref stale) = stale_entry {
+                if let Some(ref etag) = stale.etag
+                    && !spec.headers.contains_key(IF_NONE_MATCH)
+                {
+                    spec.headers.insert(IF_NONE_MATCH, etag.clone());
+                }
+                if let Some(ref lm) = stale.last_modified
+                    && !spec.headers.contains_key(IF_MODIFIED_SINCE)
+                {
+                    spec.headers.insert(IF_MODIFIED_SINCE, lm.clone());
+                }
+            }
+            cache_ctx = Some((self.cache.clone(), cache_key, ttl, stale_entry));
+        }
+
+        let client = self.select_client(py, verify_mode, proxy_cfg, client_cert, connect_dur)?;
 
         if auto_async {
             let slot = ResponseSlot::pending();
             let slot_bg = slot.clone();
             let handle = runtime().spawn(async move {
-                let res = execute_request(client, spec).await;
+                let res = match cache_ctx {
+                    Some((cache, key, ttl, stale)) => {
+                        execute_request_cached(client, spec, cache, key, ttl, stale).await
+                    }
+                    None => execute_request(client, spec).await,
+                };
                 slot_bg.complete(res);
             });
             slot.set_abort(handle.abort_handle());
             return Ok(NativeResponse::from_slot(slot));
         }
 
-        let res = py.detach(move || runtime().block_on(execute_request(client, spec)));
+        let res = py.detach(move || {
+            runtime().block_on(async move {
+                match cache_ctx {
+                    Some((cache, key, ttl, stale)) => {
+                        execute_request_cached(client, spec, cache, key, ttl, stale).await
+                    }
+                    None => execute_request(client, spec).await,
+                }
+            })
+        });
         let data = res.map_err(|e| e.into_py_err(py))?;
         Ok(NativeResponse::from_data(data))
     }
@@ -291,10 +380,339 @@ impl NativeClient {
         if let Ok(mut map) = self.clients.write() {
             map.clear();
         }
+        if let Ok(mut map) = self.cache.write() {
+            map.clear();
+        }
     }
 }
 
 impl NativeClient {
+    fn select_client(
+        &self,
+        py: Python<'_>,
+        verify_mode: VerifyMode,
+        proxy_cfg: ProxyConfig,
+        client_cert: Option<ClientCert>,
+        connect_dur: Option<Duration>,
+    ) -> PyResult<Client> {
+        if verify_mode == VerifyMode::Default
+            && proxy_cfg.is_empty()
+            && client_cert.is_none()
+            && connect_dur.is_none()
+        {
+            return Ok(self.default_client.clone());
+        }
+        let key = ClientKey {
+            verify: verify_mode,
+            proxies: proxy_cfg,
+            cert: client_cert,
+            connect_timeout_us: connect_dur.map(|d| d.as_micros().min(u64::MAX as u128) as u64),
+        };
+        self.get_or_build_client(&key)
+            .map_err(|e| e.into_py_err(py))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn download_sync(
+        &self,
+        py: Python<'_>,
+        url: &str,
+        path: String,
+        resume: bool,
+        session_headers: Option<&Bound<'_, crate::structures::CaseInsensitiveDict>>,
+        request_headers: Option<&Bound<'_, PyAny>>,
+        session_params: Option<&Bound<'_, PyAny>>,
+        request_params: Option<&Bound<'_, PyAny>>,
+        auth_pair: Option<(String, String)>,
+        cookie_header: Option<String>,
+        connect_timeout: Option<f64>,
+        read_timeout: Option<f64>,
+        allow_redirects: bool,
+        max_redirects: usize,
+        verify: Option<&Bound<'_, PyAny>>,
+        proxies: Option<&Bound<'_, PyDict>>,
+        cert: Option<&Bound<'_, PyAny>>,
+        retry_policy: Option<&Bound<'_, PyDict>>,
+        on_progress: Option<Py<PyAny>>,
+    ) -> PyResult<DownloadResult> {
+        let verify_mode = extract_verify(verify)?;
+        let proxy_cfg = extract_proxies(proxies)?;
+        let client_cert = extract_cert(cert)?;
+        let retry = extract_retry_policy(retry_policy)?;
+        let connect_dur = validate_opt_timeout(connect_timeout)?;
+        let read_dur = validate_opt_timeout(read_timeout)?;
+
+        let spec = crate::fast_path::build_fast_request_spec(
+            py,
+            "GET",
+            url,
+            session_headers,
+            request_headers,
+            session_params,
+            request_params,
+            None,
+            None,
+            None,
+            auth_pair,
+            cookie_header,
+            read_dur,
+            allow_redirects,
+            max_redirects,
+            true,
+            retry,
+        )?;
+        let client = self.select_client(py, verify_mode, proxy_cfg, client_cert, connect_dur)?;
+
+        let res = py.detach(move || {
+            runtime().block_on(execute_download(client, spec, path, resume, on_progress))
+        });
+        res.map_err(|e| e.into_py_err(py))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn download_async(
+        &self,
+        py: Python<'_>,
+        url: &str,
+        path: String,
+        resume: bool,
+        session_headers: Option<&Bound<'_, crate::structures::CaseInsensitiveDict>>,
+        request_headers: Option<&Bound<'_, PyAny>>,
+        session_params: Option<&Bound<'_, PyAny>>,
+        request_params: Option<&Bound<'_, PyAny>>,
+        auth_pair: Option<(String, String)>,
+        cookie_header: Option<String>,
+        connect_timeout: Option<f64>,
+        read_timeout: Option<f64>,
+        allow_redirects: bool,
+        max_redirects: usize,
+        verify: Option<&Bound<'_, PyAny>>,
+        proxies: Option<&Bound<'_, PyDict>>,
+        cert: Option<&Bound<'_, PyAny>>,
+        retry_policy: Option<&Bound<'_, PyDict>>,
+        on_progress: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let verify_mode = extract_verify(verify)?;
+        let proxy_cfg = extract_proxies(proxies)?;
+        let client_cert = extract_cert(cert)?;
+        let retry = extract_retry_policy(retry_policy)?;
+        let connect_dur = validate_opt_timeout(connect_timeout)?;
+        let read_dur = validate_opt_timeout(read_timeout)?;
+
+        let spec = crate::fast_path::build_fast_request_spec(
+            py,
+            "GET",
+            url,
+            session_headers,
+            request_headers,
+            session_params,
+            request_params,
+            None,
+            None,
+            None,
+            auth_pair,
+            cookie_header,
+            read_dur,
+            allow_redirects,
+            max_redirects,
+            true,
+            retry,
+        )?;
+        let client = self.select_client(py, verify_mode, proxy_cfg, client_cert, connect_dur)?;
+
+        spawn_asyncio_future(
+            py,
+            execute_download(client, spec, path, resume, on_progress),
+            |py, result| Ok(Py::new(py, result)?.into_any()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_fast_sync(
+        &self,
+        py: Python<'_>,
+        method: &str,
+        urls: &[String],
+        session_headers: Option<&Bound<'_, crate::structures::CaseInsensitiveDict>>,
+        request_headers: Option<&Bound<'_, PyAny>>,
+        session_params: Option<&Bound<'_, PyAny>>,
+        request_params: Option<&Bound<'_, PyAny>>,
+        auth_pair: Option<(String, String)>,
+        cookie_header: Option<String>,
+        connect_timeout: Option<f64>,
+        read_timeout: Option<f64>,
+        allow_redirects: bool,
+        max_redirects: usize,
+        verify: Option<&Bound<'_, PyAny>>,
+        proxies: Option<&Bound<'_, PyDict>>,
+        cert: Option<&Bound<'_, PyAny>>,
+        retry_policy: Option<&Bound<'_, PyDict>>,
+        concurrency: Option<usize>,
+        cache_ttl: Option<f64>,
+        return_exceptions: bool,
+    ) -> PyResult<Vec<Result<NativeResponse, CoreError>>> {
+        let verify_mode = extract_verify(verify)?;
+        let proxy_cfg = extract_proxies(proxies)?;
+        let client_cert = extract_cert(cert)?;
+        let retry = extract_retry_policy(retry_policy)?;
+        let connect_dur = validate_opt_timeout(connect_timeout)?;
+        let read_dur = validate_opt_timeout(read_timeout)?;
+
+        let client = self.select_client(py, verify_mode, proxy_cfg, client_cert, connect_dur)?;
+        let mut specs = Vec::with_capacity(urls.len());
+        for url in urls {
+            let spec = crate::fast_path::build_fast_request_spec(
+                py,
+                method,
+                url,
+                session_headers,
+                request_headers,
+                session_params,
+                request_params,
+                None,
+                None,
+                None,
+                auth_pair.clone(),
+                cookie_header.clone(),
+                read_dur,
+                allow_redirects,
+                max_redirects,
+                false,
+                retry.clone(),
+            )?;
+            specs.push(spec);
+        }
+
+        let limit = concurrency.unwrap_or_else(crate::runtime::get_max_concurrency).max(1);
+        let ttl_dur = cache_ttl.filter(|&t| t.is_finite() && t > 0.0).map(Duration::from_secs_f64);
+        let cache = self.cache.clone();
+
+        let results = py.detach(move || {
+            runtime().block_on(execute_batch(client, specs, limit, cache, ttl_dur))
+        });
+
+        let mut out = Vec::with_capacity(results.len());
+        for res in results {
+            match res {
+                Ok(data) => out.push(Ok(NativeResponse::from_data(data))),
+                Err(e) => {
+                    if return_exceptions {
+                        out.push(Err(e));
+                    } else {
+                        return Err(e.into_py_err(py));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_fast_async(
+        &self,
+        py: Python<'_>,
+        session_py: Py<PyAny>,
+        method: &str,
+        urls: Vec<String>,
+        session_headers: Option<&Bound<'_, crate::structures::CaseInsensitiveDict>>,
+        request_headers: Option<&Bound<'_, PyAny>>,
+        session_params: Option<&Bound<'_, PyAny>>,
+        request_params: Option<&Bound<'_, PyAny>>,
+        auth_pair: Option<(String, String)>,
+        cookie_header: Option<String>,
+        connect_timeout: Option<f64>,
+        read_timeout: Option<f64>,
+        allow_redirects: bool,
+        max_redirects: usize,
+        verify: Option<&Bound<'_, PyAny>>,
+        proxies: Option<&Bound<'_, PyDict>>,
+        cert: Option<&Bound<'_, PyAny>>,
+        retry_policy: Option<&Bound<'_, PyDict>>,
+        concurrency: Option<usize>,
+        cache_ttl: Option<f64>,
+        return_exceptions: bool,
+    ) -> PyResult<Py<PyAny>> {
+        if urls.is_empty() {
+            let empty = PyList::empty(py).into_any().unbind();
+            return ready_asyncio_future(py, Ok(empty));
+        }
+
+        let verify_mode = extract_verify(verify)?;
+        let proxy_cfg = extract_proxies(proxies)?;
+        let client_cert = extract_cert(cert)?;
+        let retry = extract_retry_policy(retry_policy)?;
+        let connect_dur = validate_opt_timeout(connect_timeout)?;
+        let read_dur = validate_opt_timeout(read_timeout)?;
+
+        let client = self.select_client(py, verify_mode, proxy_cfg, client_cert, connect_dur)?;
+        let mut specs = Vec::with_capacity(urls.len());
+        for url in &urls {
+            let spec = crate::fast_path::build_fast_request_spec(
+                py,
+                method,
+                url,
+                session_headers,
+                request_headers,
+                session_params,
+                request_params,
+                None,
+                None,
+                None,
+                auth_pair.clone(),
+                cookie_header.clone(),
+                read_dur,
+                allow_redirects,
+                max_redirects,
+                false,
+                retry.clone(),
+            )?;
+            specs.push(spec);
+        }
+
+        let limit = concurrency.unwrap_or_else(crate::runtime::get_max_concurrency).max(1);
+        let ttl_dur = cache_ttl.filter(|&t| t.is_finite() && t > 0.0).map(Duration::from_secs_f64);
+        let cache = self.cache.clone();
+        let method_upper = method.to_ascii_uppercase();
+
+        spawn_asyncio_future(
+            py,
+            async move {
+                let results = execute_batch(client, specs, limit, cache, ttl_dur).await;
+                Ok(results)
+            },
+            move |py, results| {
+                let mut py_items: Vec<Py<PyAny>> = Vec::with_capacity(results.len());
+                for (res, url) in results.into_iter().zip(urls) {
+                    match res {
+                        Ok(data) => {
+                            let native_py = Py::new(py, NativeResponse::from_data(data))?;
+                            let resp = crate::models::Response::from_fast(
+                                native_py.clone_ref(py),
+                                Some(session_py.clone_ref(py)),
+                                method_upper.clone(),
+                                url,
+                                true,
+                            );
+                            if native_py.bind(py).borrow().has_set_cookies(py)? {
+                                resp.sync_session_cookies_inner(py)?;
+                            }
+                            py_items.push(Py::new(py, resp)?.into_any());
+                        }
+                        Err(e) => {
+                            if return_exceptions {
+                                let py_err = e.into_py_err(py);
+                                py_items.push(py_err.into_value(py).into_any());
+                            } else {
+                                return Err(e.into_py_err(py));
+                            }
+                        }
+                    }
+                }
+                Ok(PyList::new(py, py_items)?.into_any().unbind())
+            },
+        )
+    }
+
     fn get_or_build_client(&self, key: &ClientKey) -> Result<Client, CoreError> {
         if key.verify == VerifyMode::Default
             && key.proxies.is_empty()
@@ -326,7 +744,7 @@ fn build_client(key: &ClientKey) -> Result<Client, CoreError> {
     let mut builder = Client::builder()
         .redirect(RedirectPolicy::none())
         .tcp_nodelay(true)
-        .pool_max_idle_per_host(64);
+        .pool_max_idle_per_host(128);
 
     if let Some(us) = key.connect_timeout_us {
         builder = builder.connect_timeout(Duration::from_micros(us));
@@ -506,6 +924,290 @@ fn retry_after_delay(resp: &reqwest::Response, policy: &RetryPolicy) -> Option<D
     None
 }
 
+async fn execute_request_cached(
+    client: Client,
+    spec: RequestSpec,
+    cache: ResponseCache,
+    key: (Method, String),
+    ttl: Duration,
+    stale: Option<CacheEntry>,
+) -> Result<Arc<ResponseData>, CoreError> {
+    let data = execute_request(client, spec).await?;
+
+    if data.status_code == 304
+        && let Some(mut entry) = stale
+    {
+        entry.expires_at = Instant::now() + ttl;
+        if let Some(etag) = data.headers.get(ETAG) {
+            entry.etag = Some(etag.clone());
+        }
+        if let Some(lm) = data.headers.get(LAST_MODIFIED) {
+            entry.last_modified = Some(lm.clone());
+        }
+        let cached = entry.data.clone();
+        if let Ok(mut map) = cache.write() {
+            map.insert(key, entry);
+        }
+        return Ok(cached);
+    }
+
+    if matches!(data.status_code, 200 | 203 | 204 | 206 | 300 | 301 | 404 | 410)
+        && let Some(ref buffered) = data.buffered
+    {
+        let cached_data = Arc::new(ResponseData {
+            status_code: data.status_code,
+            reason: data.reason,
+            url: data.url.clone(),
+            headers: data.headers.clone(),
+            set_cookies: data.set_cookies.clone(),
+            elapsed_secs: 0.0,
+            history: data.history.clone(),
+            buffered: Some(buffered.clone()),
+            stream_body: None,
+            from_cache: true,
+        });
+        let entry = CacheEntry {
+            data: cached_data,
+            expires_at: Instant::now() + ttl,
+            etag: data.headers.get(ETAG).cloned(),
+            last_modified: data.headers.get(LAST_MODIFIED).cloned(),
+        };
+        if let Ok(mut map) = cache.write() {
+            if map.len() >= MAX_CACHE_ENTRIES {
+                let now = Instant::now();
+                map.retain(|_, v| v.expires_at > now);
+                if map.len() >= MAX_CACHE_ENTRIES {
+                    map.clear();
+                }
+            }
+            map.insert(key, entry);
+        }
+    }
+
+    Ok(data)
+}
+
+async fn execute_batch(
+    client: Client,
+    specs: Vec<RequestSpec>,
+    concurrency: usize,
+    cache: ResponseCache,
+    ttl_dur: Option<Duration>,
+) -> Vec<Result<Arc<ResponseData>, CoreError>> {
+    let total = specs.len();
+    let mut results: Vec<Option<Result<Arc<ResponseData>, CoreError>>> =
+        (0..total).map(|_| None).collect();
+
+    let mut futs = stream::iter(specs.into_iter().enumerate().map(|(idx, mut spec)| {
+        let client = client.clone();
+        let cache = cache.clone();
+        async move {
+            if let Some(ttl) = ttl_dur
+                && matches!(spec.method, Method::GET | Method::HEAD)
+            {
+                let key = (spec.method.clone(), spec.url.as_str().to_owned());
+                let stale = {
+                    let guard = cache.read().expect("cache lock poisoned");
+                    if let Some(entry) = guard.get(&key) {
+                        if Instant::now() < entry.expires_at {
+                            return (idx, Ok(entry.data.clone()));
+                        }
+                        Some(entry.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(ref s) = stale {
+                    if let Some(ref etag) = s.etag
+                        && !spec.headers.contains_key(IF_NONE_MATCH)
+                    {
+                        spec.headers.insert(IF_NONE_MATCH, etag.clone());
+                    }
+                    if let Some(ref lm) = s.last_modified
+                        && !spec.headers.contains_key(IF_MODIFIED_SINCE)
+                    {
+                        spec.headers.insert(IF_MODIFIED_SINCE, lm.clone());
+                    }
+                }
+                let res = execute_request_cached(client, spec, cache, key, ttl, stale).await;
+                return (idx, res);
+            }
+            let res = execute_request(client, spec).await;
+            (idx, res)
+        }
+    }))
+    .buffer_unordered(concurrency);
+
+    while let Some((idx, res)) = futs.next().await {
+        results[idx] = Some(res);
+    }
+
+    results
+        .into_iter()
+        .map(|opt| opt.unwrap_or_else(|| Err(CoreError::Request("Batch task dropped".to_owned()))))
+        .collect()
+}
+
+async fn execute_download(
+    client: Client,
+    mut spec: RequestSpec,
+    path: String,
+    resume: bool,
+    on_progress: Option<Py<PyAny>>,
+) -> Result<DownloadResult, CoreError> {
+    let started = Instant::now();
+    let existing_size: u64 = if resume {
+        tokio::fs::metadata(&path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    if resume && existing_size > 0 && !spec.headers.contains_key(RANGE) {
+        let range_val = HeaderValue::from_str(&format!("bytes={existing_size}-"))
+            .map_err(|e| CoreError::InvalidHeader(e.to_string()))?;
+        spec.headers.insert(RANGE, range_val);
+    }
+
+    let sem = concurrency_semaphore();
+    let _permit = sem
+        .acquire_owned()
+        .await
+        .map_err(|_| CoreError::Request("Concurrency semaphore closed".to_owned()))?;
+
+    let mut resp_opt: Option<reqwest::Response> = None;
+    for hop in 0..=spec.max_redirects {
+        let (resp, _) = send_with_retries(&client, &spec, &[]).await?;
+        let status_code = resp.status().as_u16();
+        let is_redirect = matches!(status_code, 301 | 302 | 303 | 307 | 308);
+        if spec.allow_redirects
+            && is_redirect
+            && let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
+        {
+            if hop >= spec.max_redirects {
+                return Err(CoreError::TooManyRedirects(format!(
+                    "Exceeded {} redirects.",
+                    spec.max_redirects
+                )));
+            }
+            let next_url = spec.url.join(loc).map_err(|e| {
+                CoreError::InvalidUrl(format!("Invalid redirect Location '{loc}': {e}"))
+            })?;
+            if url_origin(&spec.url) != url_origin(&next_url) {
+                spec.headers.remove(AUTHORIZATION);
+                spec.headers.remove(COOKIE);
+            }
+            spec.url = next_url;
+            continue;
+        }
+        resp_opt = Some(resp);
+        break;
+    }
+
+    let mut resp = resp_opt.ok_or_else(|| {
+        CoreError::TooManyRedirects(format!("Exceeded {} redirects.", spec.max_redirects))
+    })?;
+
+    let status_code = resp.status().as_u16();
+    let final_url = resp.url().to_string();
+
+    if resume && existing_size > 0 && status_code == 416 {
+        return Ok(DownloadResult {
+            path,
+            url: final_url,
+            status_code,
+            bytes_written: existing_size,
+            total_bytes: Some(existing_size),
+            resumed: true,
+            elapsed: started.elapsed().as_secs_f64(),
+        });
+    }
+
+    if status_code >= 400 {
+        return Err(CoreError::Request(format!(
+            "HTTP {status_code} error downloading {final_url}"
+        )));
+    }
+
+    let resumed = resume && existing_size > 0 && status_code == 206;
+    let total_bytes: Option<u64> = if resumed {
+        resp.headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.rsplit('/').next())
+            .and_then(|n| n.parse::<u64>().ok())
+            .or_else(|| resp.content_length().map(|c| c + existing_size))
+    } else {
+        resp.content_length()
+    };
+
+    if let Some(parent) = std::path::Path::new(&path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+
+    let file = if resumed {
+        tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .await
+            .map_err(|e| CoreError::Request(format!("Failed to open '{path}': {e}")))?
+    } else {
+        tokio::fs::File::create(&path)
+            .await
+            .map_err(|e| CoreError::Request(format!("Failed to create '{path}': {e}")))?
+    };
+
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    let mut written: u64 = if resumed { existing_size } else { 0 };
+
+    loop {
+        let chunk_opt = match spec.read_timeout {
+            Some(dur) => tokio::time::timeout(dur, resp.chunk())
+                .await
+                .map_err(|_| CoreError::ReadTimeout("Read timed out".to_owned()))?
+                .map_err(CoreError::from_reqwest)?,
+            None => resp.chunk().await.map_err(CoreError::from_reqwest)?,
+        };
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
+        writer
+            .write_all(&chunk)
+            .await
+            .map_err(|e| CoreError::Request(format!("Failed writing '{path}': {e}")))?;
+        written += chunk.len() as u64;
+        if let Some(ref cb) = on_progress {
+            let cb_res: Result<(), CoreError> = Python::attach(|py| {
+                cb.bind(py)
+                    .call1((written, total_bytes))
+                    .map(|_| ())
+                    .map_err(|e| CoreError::Request(e.to_string()))
+            });
+            cb_res?;
+        }
+    }
+
+    writer
+        .flush()
+        .await
+        .map_err(|e| CoreError::Request(format!("Failed flushing '{path}': {e}")))?;
+
+    Ok(DownloadResult {
+        path,
+        url: final_url,
+        status_code,
+        bytes_written: written,
+        total_bytes,
+        resumed,
+        elapsed: started.elapsed().as_secs_f64(),
+    })
+}
+
 async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<ResponseData>, CoreError> {
     let sem = concurrency_semaphore();
     let _permit = sem
@@ -529,14 +1231,14 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
                 .collect()
         };
 
-        let (resp, _send_elapsed) = send_with_retries(&client, &spec, &applicable_cookies).await?;
+        let (mut resp, _send_elapsed) = send_with_retries(&client, &spec, &applicable_cookies).await?;
 
         let status = resp.status();
         let status_code = status.as_u16();
         let reason = status.canonical_reason().unwrap_or("");
         let final_url = resp.url().to_string();
 
-        let headers = resp.headers().clone();
+        let headers = std::mem::take(resp.headers_mut());
         let mut set_cookies = Vec::new();
         if headers.contains_key(SET_COOKIE) {
             let current_origin = url_origin(&spec.url);
@@ -550,14 +1252,18 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
             }
         }
 
-        let location = headers
-            .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_owned());
+        let location = if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            headers
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_owned())
+        } else {
+            None
+        };
 
-        let is_redirect = matches!(status_code, 301 | 302 | 303 | 307 | 308) && location.is_some();
-
-        if spec.allow_redirects && is_redirect {
+        if spec.allow_redirects
+            && let Some(loc) = location
+        {
             if hop >= spec.max_redirects {
                 return Err(CoreError::TooManyRedirects(format!(
                     "Exceeded {} redirects.",
@@ -581,11 +1287,12 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
                 set_cookies,
                 elapsed_secs: hop_started.elapsed().as_secs_f64(),
                 history: history.clone(),
-                body: AsyncMutex::new(BodyState::Buffered(body_bytes)),
+                buffered: Some(body_bytes),
+                stream_body: None,
+                from_cache: false,
             });
             history.push(hop_data);
 
-            let loc = location.expect("checked is_some above");
             let next_url = spec
                 .url
                 .join(&loc)
@@ -614,12 +1321,15 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
             continue;
         }
 
-        let body_state = if spec.stream {
-            BodyState::Streaming {
-                response: Some(resp),
-                leftover: Vec::new(),
-                read_timeout: spec.read_timeout,
-            }
+        let (buffered, stream_body) = if spec.stream {
+            (
+                None,
+                Some(AsyncMutex::new(BodyState::Streaming {
+                    response: Some(resp),
+                    leftover: Vec::new(),
+                    read_timeout: spec.read_timeout,
+                })),
+            )
         } else {
             let body_bytes: Bytes = match spec.read_timeout {
                 Some(dur) => tokio::time::timeout(dur, resp.bytes())
@@ -628,7 +1338,7 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
                     .map_err(CoreError::from_reqwest)?,
                 None => resp.bytes().await.map_err(CoreError::from_reqwest)?,
             };
-            BodyState::Buffered(body_bytes)
+            (Some(body_bytes), None)
         };
 
         return Ok(Arc::new(ResponseData {
@@ -639,7 +1349,9 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
             set_cookies,
             elapsed_secs: hop_started.elapsed().as_secs_f64(),
             history,
-            body: AsyncMutex::new(body_state),
+            buffered,
+            stream_body,
+            from_cache: false,
         }));
     }
 

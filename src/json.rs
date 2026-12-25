@@ -10,7 +10,7 @@ use crate::errors::CoreError;
 /// Serializes a Python object directly into UTF-8 JSON bytes without building
 /// an intermediate `serde_json::Value` tree.
 pub fn py_to_json_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
-    let mut buf = Vec::with_capacity(256);
+    let mut buf = Vec::with_capacity(1024);
     write_py_json(&mut buf, obj)?;
     Ok(buf)
 }
@@ -26,12 +26,49 @@ pub fn json_loads(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> {
     json_bytes_to_py(py, data)
 }
 
+const KEY_CACHE_SIZE: usize = 64;
+
+struct KeyCache<'de> {
+    slots: [Option<(&'de str, Py<PyString>)>; KEY_CACHE_SIZE],
+}
+
+impl<'de> KeyCache<'de> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            slots: [const { None }; KEY_CACHE_SIZE],
+        }
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, py: Python<'_>, key: &'de str) -> Py<PyString> {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in key.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let idx = (h as usize) & (KEY_CACHE_SIZE - 1);
+        if let Some((cached_str, ref py_str)) = self.slots[idx]
+            && cached_str == key
+        {
+            return py_str.clone_ref(py);
+        }
+        let py_str = PyString::new(py, key).unbind();
+        self.slots[idx] = Some((key, py_str.clone_ref(py)));
+        py_str
+    }
+}
+
 /// Parses UTF-8 JSON bytes directly into Python objects using a streaming
 /// `serde::de::DeserializeSeed`, avoiding any intermediate DOM allocation.
 pub fn json_bytes_to_py(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> {
     let slice = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
     let mut de = serde_json::Deserializer::from_slice(slice);
-    let seed = PySeed { py };
+    let mut cache = KeyCache::new();
+    let seed = PySeed {
+        py,
+        cache: &mut cache,
+    };
     let val = match seed.deserialize(&mut de) {
         Ok(v) => v,
         Err(e) => {
@@ -111,8 +148,8 @@ fn write_py_json(buf: &mut Vec<u8>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
         write_json_str(buf, &s.to_cow()?);
         return Ok(());
     }
-    if obj.is_instance_of::<PyBool>() {
-        if obj.extract::<bool>()? {
+    if let Ok(b) = obj.cast::<PyBool>() {
+        if b.is_true() {
             buf.extend_from_slice(b"true");
         } else {
             buf.extend_from_slice(b"false");
@@ -168,8 +205,8 @@ fn write_py_json(buf: &mut Vec<u8>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
                 write_json_str(buf, &ks.to_cow()?);
             } else if k.is_none() {
                 buf.extend_from_slice(b"\"null\"");
-            } else if k.is_instance_of::<PyBool>() {
-                buf.extend_from_slice(if k.extract::<bool>()? {
+            } else if let Ok(kb) = k.cast::<PyBool>() {
+                buf.extend_from_slice(if kb.is_true() {
                     b"\"true\""
                 } else {
                     b"\"false\""
@@ -207,24 +244,28 @@ fn write_py_json(buf: &mut Vec<u8>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
     )))
 }
 
-#[derive(Copy, Clone)]
-struct PySeed<'py> {
+struct PySeed<'py, 'c, 'de> {
     py: Python<'py>,
+    cache: &'c mut KeyCache<'de>,
 }
 
-impl<'de, 'py> DeserializeSeed<'de> for PySeed<'py> {
+impl<'de, 'py, 'c> DeserializeSeed<'de> for PySeed<'py, 'c, 'de> {
     type Value = Py<PyAny>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(PyVisitor { py: self.py })
+        deserializer.deserialize_any(PyVisitor {
+            py: self.py,
+            cache: self.cache,
+        })
     }
 }
 
-struct PyVisitor<'py> {
+struct PyVisitor<'py, 'c, 'de> {
     py: Python<'py>,
+    cache: &'c mut KeyCache<'de>,
 }
 
-impl<'de, 'py> Visitor<'de> for PyVisitor<'py> {
+impl<'de, 'py, 'c> Visitor<'de> for PyVisitor<'py, 'c, 'de> {
     type Value = Py<PyAny>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -267,8 +308,10 @@ impl<'de, 'py> Visitor<'de> for PyVisitor<'py> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-        let seed = PySeed { py: self.py };
-        while let Some(elem) = seq.next_element_seed(seed)? {
+        while let Some(elem) = seq.next_element_seed(PySeed {
+            py: self.py,
+            cache: self.cache,
+        })? {
             items.push(elem);
         }
         PyList::new(self.py, items)
@@ -278,36 +321,50 @@ impl<'de, 'py> Visitor<'de> for PyVisitor<'py> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let dict = PyDict::new(self.py);
-        let seed = PySeed { py: self.py };
-        while let Some(key) = map.next_key_seed(PyKeySeed { py: self.py })? {
-            let val = map.next_value_seed(seed)?;
+        while let Some(key) = map.next_key_seed(PyKeySeed {
+            py: self.py,
+            cache: self.cache,
+        })? {
+            let val = map.next_value_seed(PySeed {
+                py: self.py,
+                cache: self.cache,
+            })?;
             dict.set_item(key, val).map_err(serde::de::Error::custom)?;
         }
         Ok(dict.into_any().unbind())
     }
 }
 
-struct PyKeySeed<'py> {
+struct PyKeySeed<'py, 'c, 'de> {
     py: Python<'py>,
+    cache: &'c mut KeyCache<'de>,
 }
 
-impl<'de, 'py> DeserializeSeed<'de> for PyKeySeed<'py> {
+impl<'de, 'py, 'c> DeserializeSeed<'de> for PyKeySeed<'py, 'c, 'de> {
     type Value = Py<PyString>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_str(PyKeyVisitor { py: self.py })
+        deserializer.deserialize_str(PyKeyVisitor {
+            py: self.py,
+            cache: self.cache,
+        })
     }
 }
 
-struct PyKeyVisitor<'py> {
+struct PyKeyVisitor<'py, 'c, 'de> {
     py: Python<'py>,
+    cache: &'c mut KeyCache<'de>,
 }
 
-impl<'de, 'py> Visitor<'de> for PyKeyVisitor<'py> {
+impl<'de, 'py, 'c> Visitor<'de> for PyKeyVisitor<'py, 'c, 'de> {
     type Value = Py<PyString>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a JSON object key string")
+    }
+
+    fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        Ok(self.cache.get_or_insert(self.py, v))
     }
 
     fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {

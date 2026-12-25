@@ -2,7 +2,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from ._core import Response, api_request as request
+from ._core import (
+    DownloadResult,
+    Response,
+    api_download as download,
+    api_get_many as get_many,
+    api_request as request,
+)
 
 
 def get(url: str, params: Any = None, **kwargs: Any) -> Response:

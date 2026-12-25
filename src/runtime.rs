@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -13,6 +13,8 @@ const DEFAULT_MAX_CONCURRENCY: usize = 128;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static MAX_CONCURRENCY: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_CONCURRENCY);
+static CUSTOM_SEMAPHORE: AtomicBool = AtomicBool::new(false);
+static DEFAULT_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static SEMAPHORE: OnceLock<RwLock<Arc<Semaphore>>> = OnceLock::new();
 
 pub fn runtime() -> &'static Runtime {
@@ -25,7 +27,13 @@ pub fn runtime() -> &'static Runtime {
     })
 }
 
+#[inline]
 pub fn concurrency_semaphore() -> Arc<Semaphore> {
+    if !CUSTOM_SEMAPHORE.load(Ordering::Relaxed) {
+        return DEFAULT_SEMAPHORE
+            .get_or_init(|| Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENCY)))
+            .clone();
+    }
     let lock = SEMAPHORE
         .get_or_init(|| RwLock::new(Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENCY))));
     lock.read().expect("semaphore lock poisoned").clone()
@@ -42,6 +50,7 @@ pub fn set_max_concurrency(limit: usize) -> PyResult<()> {
     MAX_CONCURRENCY.store(limit, Ordering::Relaxed);
     let lock = SEMAPHORE.get_or_init(|| RwLock::new(Arc::new(Semaphore::new(limit))));
     *lock.write().expect("semaphore lock poisoned") = Arc::new(Semaphore::new(limit));
+    CUSTOM_SEMAPHORE.store(true, Ordering::Release);
     Ok(())
 }
 

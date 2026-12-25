@@ -19,13 +19,15 @@ use pyo3::prelude::*;
 
 use adapters::{BaseAdapter, HTTPAdapter, Retry, retry_to_dict};
 use auth::{AuthBase, HTTPBasicAuth, HTTPProxyAuth, basic_auth_header, build_digest_header};
-use client::NativeClient;
+use client::{DownloadResult, NativeClient};
 use cookies::{build_cookie_header_native, parse_set_cookies};
 use json::{json_dumps, json_loads};
 use models::{PreparedRequest, Request, Response};
-use response::{NativeResponse, wait_responses};
+use response::{NativeResponse, gather_responses_async, wait_responses};
 use runtime::{_resolve_py_future, get_max_concurrency, set_max_concurrency};
-use session::{AsyncSession, Session, api_request, get_auto_async, set_auto_async};
+use session::{
+    AsyncSession, Session, api_download, api_get_many, api_request, get_auto_async, set_auto_async,
+};
 use sleep::{sleep_async, sleep_sync};
 use status_codes::{LookupDict, make_status_codes};
 use structures::CaseInsensitiveDict;
@@ -52,6 +54,7 @@ fn set_concurrency(limit: usize) -> PyResult<()> {
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeClient>()?;
     m.add_class::<NativeResponse>()?;
+    m.add_class::<DownloadResult>()?;
     m.add_class::<CaseInsensitiveDict>()?;
     m.add_class::<LookupDict>()?;
     m.add_class::<Retry>()?;
@@ -69,11 +72,14 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sleep_sync, m)?)?;
     m.add_function(wrap_pyfunction!(sleep_async, m)?)?;
     m.add_function(wrap_pyfunction!(wait_responses, m)?)?;
+    m.add_function(wrap_pyfunction!(gather_responses_async, m)?)?;
     m.add_function(wrap_pyfunction!(max_concurrency, m)?)?;
     m.add_function(wrap_pyfunction!(set_concurrency, m)?)?;
     m.add_function(wrap_pyfunction!(get_auto_async, m)?)?;
     m.add_function(wrap_pyfunction!(set_auto_async, m)?)?;
     m.add_function(wrap_pyfunction!(api_request, m)?)?;
+    m.add_function(wrap_pyfunction!(api_download, m)?)?;
+    m.add_function(wrap_pyfunction!(api_get_many, m)?)?;
     m.add_function(wrap_pyfunction!(json_dumps, m)?)?;
     m.add_function(wrap_pyfunction!(json_loads, m)?)?;
     m.add_function(wrap_pyfunction!(_resolve_py_future, m)?)?;

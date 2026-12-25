@@ -32,7 +32,9 @@ pub struct ResponseData {
     pub set_cookies: Vec<String>,
     pub elapsed_secs: f64,
     pub history: Vec<Arc<ResponseData>>,
-    pub body: AsyncMutex<BodyState>,
+    pub buffered: Option<Bytes>,
+    pub stream_body: Option<AsyncMutex<BodyState>>,
+    pub from_cache: bool,
 }
 
 impl ResponseData {
@@ -68,7 +70,11 @@ impl ResponseData {
 
     #[inline]
     pub fn try_buffered_bytes(&self) -> Option<Bytes> {
-        let guard = self.body.try_lock().ok()?;
+        if let Some(ref b) = self.buffered {
+            return Some(b.clone());
+        }
+        let mutex = self.stream_body.as_ref()?;
+        let guard = mutex.try_lock().ok()?;
         match &*guard {
             BodyState::Buffered(b) => Some(b.clone()),
             _ => None,
@@ -76,7 +82,13 @@ impl ResponseData {
     }
 
     pub async fn read_all_bytes(&self) -> Result<Bytes, CoreError> {
-        let mut guard = self.body.lock().await;
+        if let Some(ref b) = self.buffered {
+            return Ok(b.clone());
+        }
+        let Some(ref mutex) = self.stream_body else {
+            return Ok(Bytes::new());
+        };
+        let mut guard = mutex.lock().await;
         match &mut *guard {
             BodyState::Buffered(b) => Ok(b.clone()),
             BodyState::Consumed => Err(CoreError::StreamConsumed(
@@ -107,8 +119,17 @@ impl ResponseData {
     }
 
     pub async fn read_next_chunk(&self, chunk_size: usize) -> Result<Option<Bytes>, CoreError> {
+        if let Some(ref b) = self.buffered {
+            if b.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(b.clone()));
+        }
+        let Some(ref mutex) = self.stream_body else {
+            return Ok(None);
+        };
         let target = chunk_size.max(1);
-        let mut guard = self.body.lock().await;
+        let mut guard = mutex.lock().await;
 
         match &mut *guard {
             BodyState::Consumed => Err(CoreError::StreamConsumed(
@@ -118,8 +139,6 @@ impl ResponseData {
                 if buf.is_empty() {
                     return Ok(None);
                 }
-                // Streaming from already-buffered bytes returns slices cleanly without mutating
-                // the cached response content (Python handles offset for buffered responses).
                 Ok(Some(buf.clone()))
             }
             BodyState::Streaming {
@@ -161,9 +180,11 @@ impl ResponseData {
     }
 
     pub async fn close(&self) {
-        let mut guard = self.body.lock().await;
-        if let BodyState::Streaming { response, .. } = &mut *guard {
-            *response = None;
+        if let Some(ref mutex) = self.stream_body {
+            let mut guard = mutex.lock().await;
+            if let BodyState::Streaming { response, .. } = &mut *guard {
+                *response = None;
+            }
         }
     }
 }
@@ -225,6 +246,11 @@ impl ResponseSlot {
             )));
             self.notify.notify_waiters();
         }
+    }
+
+    #[inline]
+    pub fn result_ref(&self) -> Option<&Result<Arc<ResponseData>, CoreError>> {
+        self.result.get()
     }
 
     #[inline]
@@ -339,6 +365,12 @@ impl NativeResponse {
     }
 
     pub fn has_set_cookies(&self, py: Python<'_>) -> PyResult<bool> {
+        if let Some(Ok(data)) = self.slot.result_ref() {
+            if !data.set_cookies.is_empty() {
+                return Ok(true);
+            }
+            return Ok(data.history.iter().any(|h| !h.set_cookies.is_empty()));
+        }
         let data = self.resolve_data(py)?;
         if !data.set_cookies.is_empty() {
             return Ok(true);
@@ -416,11 +448,30 @@ impl NativeResponse {
         Ok(detected)
     }
 
+    #[getter]
+    #[allow(clippy::wrong_self_convention)]
+    pub fn from_cache(&self, py: Python<'_>) -> PyResult<bool> {
+        Ok(self.resolve_data(py)?.from_cache)
+    }
+
     pub fn is_buffered(&self, py: Python<'_>) -> PyResult<bool> {
         let data = self.resolve_data(py)?;
+        if data.buffered.is_some() {
+            return Ok(true);
+        }
+        let Some(ref mutex) = data.stream_body else {
+            return Ok(false);
+        };
+        if let Ok(g) = mutex.try_lock() {
+            return Ok(matches!(*g, BodyState::Buffered(_)));
+        }
+        let data_clone = data.clone();
         let buffered = py.detach(move || {
             runtime().block_on(async move {
-                matches!(*data.body.lock().await, BodyState::Buffered(_))
+                match &data_clone.stream_body {
+                    Some(m) => matches!(*m.lock().await, BodyState::Buffered(_)),
+                    None => false,
+                }
             })
         });
         Ok(buffered)
@@ -605,4 +656,48 @@ pub fn wait_responses(
     });
 
     outcome.map_err(|e| e.into_py_err(py))
+}
+
+/// Resolves a batch of `Response` objects in a single Tokio task + single `asyncio.Future`,
+/// eliminating per-response coroutine/Future/GIL-acquisition overhead in `rrequests.gather()`.
+#[pyfunction]
+pub fn gather_responses_async(
+    py: Python<'_>,
+    responses: Vec<Py<crate::models::Response>>,
+) -> PyResult<Py<PyAny>> {
+    let mut pending_slots: Vec<Arc<ResponseSlot>> = Vec::new();
+    for r in &responses {
+        let rb = r.bind(py).borrow();
+        if let Some(ref native) = rb._native {
+            let slot = native.bind(py).borrow().slot();
+            if !slot.is_ready() {
+                pending_slots.push(slot);
+            }
+        }
+    }
+
+    if pending_slots.is_empty() {
+        for r in &responses {
+            crate::models::Response::ensure_resolved_sync_pub(r.bind(py), py, true)?;
+        }
+        let py_list = pyo3::types::PyList::new(py, responses)?.into_any().unbind();
+        return ready_asyncio_future(py, Ok(py_list));
+    }
+
+    spawn_asyncio_future(
+        py,
+        async move {
+            let results = join_all(pending_slots.iter().map(|s| s.wait())).await;
+            for res in results {
+                res?;
+            }
+            Ok(())
+        },
+        move |py, ()| {
+            for r in &responses {
+                crate::models::Response::ensure_resolved_sync_pub(r.bind(py), py, true)?;
+            }
+            Ok(pyo3::types::PyList::new(py, responses)?.into_any().unbind())
+        },
+    )
 }

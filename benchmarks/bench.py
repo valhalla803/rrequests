@@ -113,13 +113,22 @@ def main() -> None:
             t_req_burst = time.perf_counter() - t0
 
         with rrequests.Session(auto_async=True) as s:
+            s.get(f"{base}/fast").json()
             t0 = time.perf_counter()
             resps = [s.get(f"{base}/fast") for _ in range(n_conc)]
             _ = [r.json() for r in resps]
             t_rreq_burst_auto = time.perf_counter() - t0
 
+        with rrequests.Session() as s:
+            s.get(f"{base}/fast").json()
+            t0 = time.perf_counter()
+            resps = s.get_many([f"{base}/fast"] * n_conc)
+            _ = [r.json() for r in resps]
+            t_rreq_burst_many = time.perf_counter() - t0
+
         async def _rreq_burst_async() -> float:
             async with rrequests.AsyncSession() as s:
+                await s.get(f"{base}/fast")
                 t0 = time.perf_counter()
                 resps = [s.get(f"{base}/fast") for _ in range(n_conc)]
                 await rrequests.gather(*resps)
@@ -161,6 +170,12 @@ def main() -> None:
             resps = [s.get(f"{base}/slow") for _ in range(n_slow)]
             _ = [r.json() for r in resps]
             t_rreq_slow_auto = time.perf_counter() - t0
+
+        with rrequests.Session() as s:
+            t0 = time.perf_counter()
+            resps = s.get_many([f"{base}/slow"] * n_slow)
+            _ = [r.json() for r in resps]
+            t_rreq_slow_many = time.perf_counter() - t0
 
         async def _rreq_slow_async() -> float:
             async with rrequests.AsyncSession() as s:
@@ -242,6 +257,14 @@ def main() -> None:
             _ = [r.json() for r in resps]
             t_rreq_large_auto = time.perf_counter() - t0
 
+        # 5. Built-in HTTP cache (500 cached JSON GET)
+        with rrequests.Session(cache_ttl=60.0) as s:
+            s.get(f"{base}/fast").json()
+            t0 = time.perf_counter()
+            for _ in range(n_seq):
+                s.get(f"{base}/fast").json()
+            t_rreq_cached = time.perf_counter() - t0
+
         print(
             f"Environment: {platform.system()} {platform.machine()}, Python {sys.version.split()[0]} | "
             f"rrequests {rrequests.__version__}, requests {requests.__version__}, "
@@ -253,13 +276,15 @@ def main() -> None:
         print(_fmt("urllib3.PoolManager", t_u3_seq, t_req_seq, n_seq))
         print(_fmt("httpx.Client", t_httpx_seq, t_req_seq, n_seq))
         print(_fmt("rrequests.Session", t_rreq_seq, t_req_seq, n_seq))
+        print(_fmt("rrequests (cache_ttl=60)", t_rreq_cached, t_req_seq, n_seq))
         print()
         print(f"2) {n_conc} burst JSON GET (concurrent):")
         print(_fmt("requests.Session (sync)", t_req_burst, t_req_burst, n_conc))
         print(_fmt("httpx.AsyncClient", t_httpx_burst, t_req_burst, n_conc))
         print(_fmt("aiohttp.ClientSession", t_aiohttp_burst, t_req_burst, n_conc))
-        print(_fmt("rrequests AsyncSession", t_rreq_burst_async, t_req_burst, n_conc))
         print(_fmt("rrequests auto_async", t_rreq_burst_auto, t_req_burst, n_conc))
+        print(_fmt("rrequests AsyncSession", t_rreq_burst_async, t_req_burst, n_conc))
+        print(_fmt("rrequests get_many()", t_rreq_burst_many, t_req_burst, n_conc))
         print()
         print(f"3) {n_slow} x 50ms latency API requests:")
         print(_fmt("requests.Session (sync)", t_req_slow, t_req_slow))
@@ -267,6 +292,7 @@ def main() -> None:
         print(_fmt("aiohttp.ClientSession", t_aiohttp_slow, t_req_slow))
         print(_fmt("rrequests AsyncSession", t_rreq_slow_async, t_req_slow))
         print(_fmt("rrequests auto_async", t_rreq_slow_auto, t_req_slow))
+        print(_fmt("rrequests get_many()", t_rreq_slow_many, t_req_slow))
         print()
         print(f"4) {n_large} large JSON POST + parse (~35 KB each):")
         print(_fmt("requests.Session (sync)", t_req_large, t_req_large))

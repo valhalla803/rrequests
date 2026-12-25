@@ -90,12 +90,15 @@ def wait(
 def gather(*responses: Response) -> Any:
     """Resolves multiple responses concurrently.
 
-    - Inside a running asyncio event loop: returns an awaitable resolving all
-      responses concurrently without blocking the event loop.
+    - Inside a running asyncio event loop: resolves all `Response` objects in a
+      single Tokio task + single `asyncio.Future` (falling back to `asyncio.gather`
+      for arbitrary awaitables).
     - Outside an event loop: waits for all responses in parallel in Rust with
       the GIL released and returns the list of resolved Response objects.
     """
     if _has_running_loop():
+        if responses and all(isinstance(r, _core.Response) for r in responses):
+            return _core.gather_responses_async(list(responses))
         return asyncio.gather(*responses)
     return wait(responses)
 

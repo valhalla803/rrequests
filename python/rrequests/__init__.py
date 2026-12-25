@@ -95,6 +95,7 @@ from .__version__ import (
 )
 from .adapters import HTTPAdapter, Retry
 from .api import (
+    DownloadResult,
     adelete,
     aget,
     ahead,
@@ -104,7 +105,9 @@ from .api import (
     aput,
     arequest,
     delete,
+    download,
     get,
+    get_many,
     head,
     options,
     patch,
@@ -144,15 +147,16 @@ from .status_codes import codes
 from . import _core
 
 __all__ = (
-    "AsyncSession", "ConnectionError", "ConnectTimeout", "HTTPAdapter", "HTTPError",
-    "JSONDecodeError", "PreparedRequest", "ReadTimeout", "Request", "RequestException",
-    "Response", "Retry", "RetryError", "Session", "Timeout", "TooManyRedirects",
-    "URLRequired", "adapters", "adelete", "aget", "ahead", "aoptions", "apatch",
-    "apost", "aput", "arequest", "asleep", "auth", "auto_async", "auto_async_mode",
-    "certs", "codes", "cookies", "delete", "exceptions", "gather", "get",
-    "get_max_concurrency", "head", "help", "hooks", "map_concurrent", "models",
-    "options", "packages", "patch", "post", "put", "request", "session", "sessions",
-    "set_max_concurrency", "sleep", "sleep_sync", "spawn", "structures", "utils", "wait",
+    "AsyncSession", "ConnectionError", "ConnectTimeout", "DownloadResult", "HTTPAdapter",
+    "HTTPError", "JSONDecodeError", "PreparedRequest", "ReadTimeout", "Request",
+    "RequestException", "Response", "Retry", "RetryError", "Session", "Timeout",
+    "TooManyRedirects", "URLRequired", "adapters", "adelete", "aget", "ahead",
+    "aoptions", "apatch", "apost", "aput", "arequest", "asleep", "auth", "auto_async",
+    "auto_async_mode", "certs", "codes", "cookies", "delete", "download", "exceptions",
+    "gather", "get", "get_many", "get_max_concurrency", "head", "help", "hooks",
+    "map_concurrent", "models", "options", "packages", "patch", "post", "put",
+    "request", "session", "sessions", "set_max_concurrency", "sleep", "sleep_sync",
+    "spawn", "structures", "utils", "wait",
 )
 
 logging.getLogger(__name__).addHandler(NullHandler())
