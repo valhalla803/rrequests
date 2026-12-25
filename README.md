@@ -292,6 +292,30 @@ with rrequests.Session(cache_ttl=60.0) as s:
     s.clear_cache()
 ```
 
+### 7. Rust-Style `Result` (`Ok` / `Err`) & `rustc`-Style Diagnostics
+
+Handle errors without `try/except` using native Rust `Ok`/`Err` types, `match`/`case`, `error_for_status()`, and `try_json()`:
+
+```python
+import rrequests
+from rrequests import Ok, Err
+
+match rrequests.try_get("https://httpbin.org/status/404", raise_for_status=True):
+    case Ok(resp):
+        print(resp.try_json().unwrap_or({}))
+    case Err(err):
+        print(err)              # rustc-style diagnostic with E0301 code, URL, status, and help hint
+        print(err.code, err.kind, err.is_retryable)
+
+# Chain Rust combinators
+data = (
+    rrequests.try_get("https://httpbin.org/get")
+    .and_then(lambda r: r.error_for_status())
+    .and_then(lambda r: r.try_json())
+    .unwrap_or({})
+)
+```
+
 ---
 
 ## How `auto_async` Works

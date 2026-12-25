@@ -4,11 +4,15 @@ from typing import Any
 
 from ._core import (
     DownloadResult,
+    Err,
+    Ok,
     Response,
     api_download as download,
     api_get_many as get_many,
     api_request as request,
 )
+
+Result = Ok | Err
 
 
 def get(url: str, params: Any = None, **kwargs: Any) -> Response:
@@ -72,3 +76,66 @@ def apatch(url: str, data: Any = None, **kwargs: Any) -> Response:
 
 def adelete(url: str, **kwargs: Any) -> Response:
     return arequest("delete", url, **kwargs)
+
+
+def try_request(
+    method: str,
+    url: str,
+    *,
+    raise_for_status: bool = False,
+    **kwargs: Any,
+) -> Ok | Err:
+    """Rust-style request that never raises: returns `Ok(Response)` or `Err(RequestException)`."""
+    try:
+        resp = request(method, url, **kwargs)
+    except Exception as exc:
+        if getattr(exc, "method", None) is None:
+            try:
+                exc.method = method.upper()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        if getattr(exc, "url", None) is None:
+            try:
+                exc.url = url  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        return Err(exc)
+    if raise_for_status:
+        return resp.error_for_status()
+    return Ok(resp)
+
+
+def try_get(url: str, params: Any = None, *, raise_for_status: bool = False, **kwargs: Any) -> Ok | Err:
+    return try_request("get", url, params=params, raise_for_status=raise_for_status, **kwargs)
+
+
+def try_post(
+    url: str,
+    data: Any = None,
+    json: Any = None,
+    *,
+    raise_for_status: bool = False,
+    **kwargs: Any,
+) -> Ok | Err:
+    return try_request("post", url, data=data, json=json, raise_for_status=raise_for_status, **kwargs)
+
+
+def try_put(url: str, data: Any = None, *, raise_for_status: bool = False, **kwargs: Any) -> Ok | Err:
+    return try_request("put", url, data=data, raise_for_status=raise_for_status, **kwargs)
+
+
+def try_patch(url: str, data: Any = None, *, raise_for_status: bool = False, **kwargs: Any) -> Ok | Err:
+    return try_request("patch", url, data=data, raise_for_status=raise_for_status, **kwargs)
+
+
+def try_delete(url: str, *, raise_for_status: bool = False, **kwargs: Any) -> Ok | Err:
+    return try_request("delete", url, raise_for_status=raise_for_status, **kwargs)
+
+
+def try_head(url: str, *, raise_for_status: bool = False, **kwargs: Any) -> Ok | Err:
+    kwargs.setdefault("allow_redirects", False)
+    return try_request("head", url, raise_for_status=raise_for_status, **kwargs)
+
+
+def try_options(url: str, *, raise_for_status: bool = False, **kwargs: Any) -> Ok | Err:
+    return try_request("options", url, raise_for_status=raise_for_status, **kwargs)

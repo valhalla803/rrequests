@@ -1682,7 +1682,9 @@ impl Response {
                 if !slf.borrow()._resolved {
                     Self::ensure_resolved_sync(slf, py, true)?;
                 }
-                return native.bind(py).borrow().json(py);
+                return native.bind(py).borrow().json(py).map_err(|e| {
+                    enrich_response_error(slf, py, e)
+                });
             }
         }
         Self::ensure_resolved_sync(slf, py, true)?;
@@ -1694,16 +1696,31 @@ impl Response {
                 Err(e) => {
                     let exc_mod = py.import("rrequests.exceptions")?;
                     let jde = exc_mod.getattr("JSONDecodeError")?;
-                    return Err(PyErr::from_value(jde.call1((e.to_string(), txt, 0))?));
+                    let err = PyErr::from_value(jde.call1((e.to_string(), txt, 0))?);
+                    return Err(enrich_response_error(slf, py, err));
                 }
             }
         }
         if let Some(ref cached) = slf.borrow()._content_cache {
-            return json_loads(py, cached.as_bytes(py));
+            return json_loads(py, cached.as_bytes(py))
+                .map_err(|e| enrich_response_error(slf, py, e));
         }
         let exc_mod = py.import("rrequests.exceptions")?;
         let jde = exc_mod.getattr("JSONDecodeError")?;
-        Err(PyErr::from_value(jde.call1(("Empty response", "", 0))?))
+        Err(enrich_response_error(
+            slf,
+            py,
+            PyErr::from_value(jde.call1(("Empty response", "", 0))?),
+        ))
+    }
+
+    #[pyo3(signature = (**kwargs))]
+    fn try_json(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        crate::result::py_result_to_result_obj(py, Self::json(slf, py, kwargs))
     }
 
     fn aread(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -1820,6 +1837,27 @@ impl Response {
         Ok(())
     }
 
+    /// Rust `reqwest::Response::error_for_status` equivalent: returns `Ok(self)`
+    /// for 1xx–3xx responses or `Err(HTTPError)` for 4xx/5xx responses without raising.
+    fn error_for_status(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match Self::raise_for_status(slf, py) {
+            Ok(()) => Ok(Py::new(
+                py,
+                crate::result::PyOk {
+                    value: slf.clone().into_any().unbind(),
+                },
+            )?
+            .into_any()),
+            Err(py_err) => Ok(Py::new(
+                py,
+                crate::result::PyErrResult {
+                    error: py_err.into_value(py).into_any(),
+                },
+            )?
+            .into_any()),
+        }
+    }
+
     #[getter]
     fn j(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
         if let Some(ref cached) = slf.borrow()._json_dot_cache {
@@ -1876,4 +1914,23 @@ impl Response {
         }
         Ok(())
     }
+}
+
+fn enrich_response_error(slf: &Bound<'_, Response>, py: Python<'_>, err: PyErr) -> PyErr {
+    let val = err.value(py);
+    if let Ok(url) = Response::url(slf, py)
+        && !url.is_empty()
+    {
+        let _ = val.setattr("url", url);
+    }
+    if let Some(ref m) = slf.borrow()._fast_method {
+        let _ = val.setattr("method", m.as_str());
+    }
+    if let Ok(code) = Response::status_code(slf, py)
+        && code > 0
+    {
+        let _ = val.setattr("status_code", code);
+    }
+    let _ = val.setattr("response", slf);
+    err
 }

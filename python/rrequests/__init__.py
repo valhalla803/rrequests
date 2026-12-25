@@ -96,6 +96,9 @@ from .__version__ import (
 from .adapters import HTTPAdapter, Retry
 from .api import (
     DownloadResult,
+    Err,
+    Ok,
+    Result,
     adelete,
     aget,
     ahead,
@@ -114,6 +117,14 @@ from .api import (
     post,
     put,
     request,
+    try_delete,
+    try_get,
+    try_head,
+    try_options,
+    try_patch,
+    try_post,
+    try_put,
+    try_request,
 )
 from .concurrency import (
     asleep,
@@ -147,16 +158,17 @@ from .status_codes import codes
 from . import _core
 
 __all__ = (
-    "AsyncSession", "ConnectionError", "ConnectTimeout", "DownloadResult", "HTTPAdapter",
-    "HTTPError", "JSONDecodeError", "PreparedRequest", "ReadTimeout", "Request",
-    "RequestException", "Response", "Retry", "RetryError", "Session", "Timeout",
-    "TooManyRedirects", "URLRequired", "adapters", "adelete", "aget", "ahead",
+    "AsyncSession", "ConnectionError", "ConnectTimeout", "DownloadResult", "Err",
+    "HTTPAdapter", "HTTPError", "JSONDecodeError", "Ok", "PreparedRequest", "ReadTimeout",
+    "Request", "RequestException", "Response", "Result", "Retry", "RetryError", "Session",
+    "Timeout", "TooManyRedirects", "URLRequired", "adapters", "adelete", "aget", "ahead",
     "aoptions", "apatch", "apost", "aput", "arequest", "asleep", "auth", "auto_async",
     "auto_async_mode", "certs", "codes", "cookies", "delete", "download", "exceptions",
     "gather", "get", "get_many", "get_max_concurrency", "head", "help", "hooks",
     "map_concurrent", "models", "options", "packages", "patch", "post", "put",
     "request", "session", "sessions", "set_max_concurrency", "sleep", "sleep_sync",
-    "spawn", "structures", "utils", "wait",
+    "spawn", "structures", "try_delete", "try_get", "try_head", "try_options",
+    "try_patch", "try_post", "try_put", "try_request", "utils", "wait",
 )
 
 logging.getLogger(__name__).addHandler(NullHandler())

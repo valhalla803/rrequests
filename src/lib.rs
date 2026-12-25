@@ -8,6 +8,7 @@ mod json;
 mod models;
 mod request;
 mod response;
+mod result;
 mod runtime;
 mod session;
 mod sleep;
@@ -24,6 +25,7 @@ use cookies::{build_cookie_header_native, parse_set_cookies};
 use json::{json_dumps, json_loads};
 use models::{PreparedRequest, Request, Response};
 use response::{NativeResponse, gather_responses_async, wait_responses};
+use result::{PyErrResult, PyOk};
 use runtime::{_resolve_py_future, get_max_concurrency, set_max_concurrency};
 use session::{
     AsyncSession, Session, api_download, api_get_many, api_request, get_auto_async, set_auto_async,
@@ -55,6 +57,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeClient>()?;
     m.add_class::<NativeResponse>()?;
     m.add_class::<DownloadResult>()?;
+    m.add_class::<PyOk>()?;
+    m.add_class::<PyErrResult>()?;
     m.add_class::<CaseInsensitiveDict>()?;
     m.add_class::<LookupDict>()?;
     m.add_class::<Retry>()?;

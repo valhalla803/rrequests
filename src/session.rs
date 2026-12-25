@@ -1769,6 +1769,155 @@ impl Session {
         )
     }
 
+    #[pyo3(signature = (method, url, *, raise_for_status=false, **kwargs))]
+    fn try_request(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        method: &str,
+        url: &str,
+        raise_for_status: bool,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        let req_res = if kwargs.is_none_or(|d| d.is_empty()) {
+            Self::request(
+                slf, py, method, url, None, None, None, None, None, None, None, true, None, None,
+                None, None, None, None, None, None,
+            )
+        } else {
+            let kw = ensure_kw(py, kwargs)?;
+            call_request_kw(slf, method, url, &kw)
+        };
+        match req_res {
+            Ok(resp) => {
+                if raise_for_status {
+                    return resp.bind(py).call_method0("error_for_status").map(|v| v.unbind());
+                }
+                Ok(Py::new(
+                    py,
+                    crate::result::PyOk {
+                        value: resp.into_any(),
+                    },
+                )?
+                .into_any())
+            }
+            Err(py_err) => {
+                let exc = py_err.into_value(py);
+                let exc_b = exc.bind(py);
+                let _ = exc_b.setattr("method", method.to_ascii_uppercase());
+                if exc_b.getattr("url").ok().is_none_or(|u| u.is_none()) {
+                    let _ = exc_b.setattr("url", url);
+                }
+                Ok(Py::new(
+                    py,
+                    crate::result::PyErrResult {
+                        error: exc.into_any(),
+                    },
+                )?
+                .into_any())
+            }
+        }
+    }
+
+    #[pyo3(signature = (url, *, raise_for_status=false, **kwargs))]
+    fn try_get(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        url: &str,
+        raise_for_status: bool,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        Self::try_request(slf, py, "GET", url, raise_for_status, kwargs)
+    }
+
+    #[pyo3(signature = (url, data=None, json=None, *, raise_for_status=false, **kwargs))]
+    fn try_post(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        url: &str,
+        data: Option<&Bound<'_, PyAny>>,
+        json: Option<&Bound<'_, PyAny>>,
+        raise_for_status: bool,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        let kw = ensure_kw(py, kwargs)?;
+        if let Some(d) = data {
+            kw.set_item("data", d)?;
+        }
+        if let Some(j) = json {
+            kw.set_item("json", j)?;
+        }
+        Self::try_request(slf, py, "POST", url, raise_for_status, Some(&kw))
+    }
+
+    #[pyo3(signature = (url, data=None, *, raise_for_status=false, **kwargs))]
+    fn try_put(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        url: &str,
+        data: Option<&Bound<'_, PyAny>>,
+        raise_for_status: bool,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        let kw = ensure_kw(py, kwargs)?;
+        if let Some(d) = data {
+            kw.set_item("data", d)?;
+        }
+        Self::try_request(slf, py, "PUT", url, raise_for_status, Some(&kw))
+    }
+
+    #[pyo3(signature = (url, data=None, *, raise_for_status=false, **kwargs))]
+    fn try_patch(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        url: &str,
+        data: Option<&Bound<'_, PyAny>>,
+        raise_for_status: bool,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        let kw = ensure_kw(py, kwargs)?;
+        if let Some(d) = data {
+            kw.set_item("data", d)?;
+        }
+        Self::try_request(slf, py, "PATCH", url, raise_for_status, Some(&kw))
+    }
+
+    #[pyo3(signature = (url, *, raise_for_status=false, **kwargs))]
+    fn try_delete(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        url: &str,
+        raise_for_status: bool,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        Self::try_request(slf, py, "DELETE", url, raise_for_status, kwargs)
+    }
+
+    #[pyo3(signature = (url, *, raise_for_status=false, **kwargs))]
+    fn try_head(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        url: &str,
+        raise_for_status: bool,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        let kw = ensure_kw(py, kwargs)?;
+        if !kw.contains("allow_redirects")? {
+            kw.set_item("allow_redirects", false)?;
+        }
+        Self::try_request(slf, py, "HEAD", url, raise_for_status, Some(&kw))
+    }
+
+    #[pyo3(signature = (url, *, raise_for_status=false, **kwargs))]
+    fn try_options(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        url: &str,
+        raise_for_status: bool,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        Self::try_request(slf, py, "OPTIONS", url, raise_for_status, kwargs)
+    }
+
     pub fn close(&self, py: Python<'_>) -> PyResult<()> {
         for adapter in self.adapters.bind(py).call_method0("values")?.try_iter()? {
             let _ = adapter?.call_method0("close");

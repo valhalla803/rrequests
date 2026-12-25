@@ -30,7 +30,8 @@ pub enum CoreError {
 
 impl CoreError {
     pub fn from_reqwest(err: reqwest::Error) -> Self {
-        let message = full_error_chain(&err);
+        let causes = error_cause_chain(&err);
+        let message = causes.join(": ");
         let lower = message.to_lowercase();
 
         if err.is_redirect() {
@@ -103,8 +104,30 @@ impl CoreError {
             }
         };
 
+        // Split chained Rust causes (`a: b: c`) into structured headline + causes list
+        let parts: Vec<&str> = msg.split(": ").collect();
+        let (headline, causes): (&str, Vec<&str>) = if parts.len() > 2 {
+            (parts[0], parts[1..].to_vec())
+        } else {
+            (msg.as_str(), Vec::new())
+        };
+
+        let kw = pyo3::types::PyDict::new(py);
+        if !causes.is_empty() {
+            let _ = kw.set_item("causes", causes);
+        }
+        // Extract URL if present in reqwest's `for url (...)` format
+        if let Some(start) = msg.find("for url (")
+            && let Some(end_rel) = msg[start + 9..].find(')')
+        {
+            let extracted_url = &msg[start + 9..start + 9 + end_rel];
+            if !extracted_url.is_empty() {
+                let _ = kw.set_item("url", extracted_url);
+            }
+        }
+
         match exc_mod.getattr(cls_name) {
-            Ok(cls) => match cls.call1((msg.as_str(),)) {
+            Ok(cls) => match cls.call((headline,), Some(&kw)) {
                 Ok(inst) => PyErr::from_value(inst),
                 Err(e) => e,
             },
@@ -119,7 +142,7 @@ impl From<CoreError> for PyErr {
     }
 }
 
-fn full_error_chain(err: &dyn StdError) -> String {
+fn error_cause_chain(err: &dyn StdError) -> Vec<String> {
     let mut parts = vec![err.to_string()];
     let mut current = err.source();
     while let Some(src) = current {
@@ -129,5 +152,5 @@ fn full_error_chain(err: &dyn StdError) -> String {
         }
         current = src.source();
     }
-    parts.join(": ")
+    parts
 }
