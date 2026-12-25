@@ -136,10 +136,23 @@ impl NativeClient {
             .get_or_build_client(&key)
             .map_err(|e| e.into_py_err(py))?;
 
+        let mut header_map = HeaderMap::new();
+        for (name, value) in headers.unwrap_or_default() {
+            let h_name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+                CoreError::InvalidHeader(format!("Invalid header name '{name}': {e}"))
+                    .into_py_err(py)
+            })?;
+            let h_val = HeaderValue::from_str(&value).map_err(|e| {
+                CoreError::InvalidHeader(format!("Invalid header value for '{name}': {e}"))
+                    .into_py_err(py)
+            })?;
+            header_map.append(h_name, h_val);
+        }
+
         let spec = RequestSpec {
             method: parsed_method,
             url: parsed_url,
-            headers: headers.unwrap_or_default(),
+            headers: header_map,
             body,
             read_timeout: read_dur,
             allow_redirects,
@@ -242,16 +255,22 @@ impl NativeClient {
             retry,
         )?;
 
-        let key = ClientKey {
-            verify: verify_mode,
-            proxies: proxy_cfg,
-            cert: client_cert,
-            connect_timeout_us: connect_dur.map(|d| d.as_micros().min(u64::MAX as u128) as u64),
+        let client = if verify_mode == VerifyMode::Default
+            && proxy_cfg.is_empty()
+            && client_cert.is_none()
+            && connect_dur.is_none()
+        {
+            self.default_client.clone()
+        } else {
+            let key = ClientKey {
+                verify: verify_mode,
+                proxies: proxy_cfg,
+                cert: client_cert,
+                connect_timeout_us: connect_dur.map(|d| d.as_micros().min(u64::MAX as u128) as u64),
+            };
+            self.get_or_build_client(&key)
+                .map_err(|e| e.into_py_err(py))?
         };
-
-        let client = self
-            .get_or_build_client(&key)
-            .map_err(|e| e.into_py_err(py))?;
 
         if auto_async {
             let (tx, rx) = watch::channel(None);
@@ -574,10 +593,8 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
             let same_origin = url_origin(&spec.url) == url_origin(&next_url);
 
             if !same_origin {
-                spec.headers.retain(|(k, _)| {
-                    !k.eq_ignore_ascii_case(AUTHORIZATION.as_str())
-                        && !k.eq_ignore_ascii_case(COOKIE.as_str())
-                });
+                spec.headers.remove(AUTHORIZATION);
+                spec.headers.remove(COOKIE);
             }
 
             let should_switch_to_get = (status_code == 303 && spec.method != Method::HEAD)
@@ -645,21 +662,8 @@ fn build_reqwest_request(
     spec: &RequestSpec,
     hop_cookies: &[(String, String)],
 ) -> Result<reqwest::RequestBuilder, CoreError> {
-    let mut header_map = HeaderMap::new();
-    let mut has_content_type = false;
-
-    for (name, value) in &spec.headers {
-        let h_name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
-            CoreError::InvalidHeader(format!("Invalid header name '{name}': {e}"))
-        })?;
-        let h_val = HeaderValue::from_str(value).map_err(|e| {
-            CoreError::InvalidHeader(format!("Invalid header value for '{name}': {e}"))
-        })?;
-        if h_name == CONTENT_TYPE {
-            has_content_type = true;
-        }
-        header_map.append(h_name, h_val);
-    }
+    let mut header_map = spec.headers.clone();
+    let has_content_type = header_map.contains_key(CONTENT_TYPE);
 
     if !hop_cookies.is_empty() {
         let mut pairs: Vec<(String, String)> = Vec::new();
@@ -852,11 +856,10 @@ fn py_stream_to_body(source: Py<PyAny>) -> Body {
     Body::wrap_stream(stream)
 }
 
-fn strip_body_headers(headers: &mut Vec<(String, String)>) {
-    headers.retain(|(k, _)| {
-        !k.eq_ignore_ascii_case(CONTENT_LENGTH.as_str())
-            && !k.eq_ignore_ascii_case(CONTENT_TYPE.as_str())
-    });
+fn strip_body_headers(headers: &mut HeaderMap) {
+    headers.remove(CONTENT_LENGTH);
+    headers.remove(CONTENT_TYPE);
+    headers.remove(http::header::TRANSFER_ENCODING);
 }
 
 fn parse_simple_cookie_pair(header: &str) -> Option<(String, String)> {

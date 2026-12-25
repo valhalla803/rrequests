@@ -102,7 +102,7 @@ impl RequestBody {
 pub struct RequestSpec {
     pub method: Method,
     pub url: Url,
-    pub headers: Vec<(String, String)>,
+    pub headers: http::HeaderMap,
     pub body: RequestBody,
     pub read_timeout: Option<Duration>,
     pub allow_redirects: bool,

@@ -1,5 +1,7 @@
 use std::sync::{Arc, Mutex};
 
+use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE};
+use http::{HeaderMap, HeaderName, HeaderValue};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString, PyTuple};
 
@@ -53,30 +55,31 @@ pub fn build_fast_request_spec(
         auth_pair
     };
 
-    // Merge session headers + request headers (case-insensitive, None deletes).
-    let mut headers: Vec<(String, String)> = match session_headers {
-        Some(sh) => sh.borrow().to_string_pairs(py)?,
-        None => Vec::new(),
+    // Clone the pre-built HeaderMap directly from Session's CaseInsensitiveDict cache.
+    let mut headers: HeaderMap = match session_headers {
+        Some(sh) => sh.borrow().to_header_map(py)?,
+        None => HeaderMap::new(),
     };
 
     if let Some(rh) = request_headers
         && !rh.is_none()
     {
         merge_headers_from_py(py, &mut headers, rh)?;
-        for (name, val) in &headers {
-            validate_header_pair(name, val).map_err(|e| e.into_py_err(py))?;
-        }
     }
 
     if let Some((user, pass)) = effective_auth {
-        set_header_ci(&mut headers, "Authorization", format_basic_auth(&user, &pass));
+        let auth_val = HeaderValue::from_str(&format_basic_auth(&user, &pass))
+            .map_err(|e| CoreError::InvalidHeader(e.to_string()).into_py_err(py))?;
+        headers.insert(AUTHORIZATION, auth_val);
     }
 
     if let Some(ch) = cookie_header
         && !ch.is_empty()
-        && !has_header_ci(&headers, "cookie")
+        && !headers.contains_key(COOKIE)
     {
-        headers.push(("Cookie".to_owned(), ch));
+        let cookie_val = HeaderValue::from_str(&ch)
+            .map_err(|e| CoreError::InvalidHeader(e.to_string()).into_py_err(py))?;
+        headers.insert(COOKIE, cookie_val);
     }
 
     let body = build_body_from_py(py, data, json_obj, multipart_fields, &mut headers)?;
@@ -94,31 +97,38 @@ pub fn build_fast_request_spec(
     })
 }
 
-fn has_header_ci(headers: &[(String, String)], name: &str) -> bool {
-    headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+fn insert_header_pair(
+    py: Python<'_>,
+    headers: &mut HeaderMap,
+    name: &str,
+    val: &str,
+) -> PyResult<()> {
+    validate_header_pair(name, val).map_err(|e| e.into_py_err(py))?;
+    let h_name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+        CoreError::InvalidHeader(format!("Invalid header name '{name}': {e}")).into_py_err(py)
+    })?;
+    let h_val = HeaderValue::from_str(val).map_err(|e| {
+        CoreError::InvalidHeader(format!("Invalid header value for '{name}': {e}")).into_py_err(py)
+    })?;
+    headers.insert(h_name, h_val);
+    Ok(())
 }
 
-fn set_header_ci(headers: &mut Vec<(String, String)>, name: &str, value: String) {
-    if let Some(entry) = headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
-        entry.0 = name.to_owned();
-        entry.1 = value;
-    } else {
-        headers.push((name.to_owned(), value));
+fn remove_header_ci(headers: &mut HeaderMap, name: &str) {
+    if let Ok(h_name) = HeaderName::from_bytes(name.as_bytes()) {
+        headers.remove(h_name);
     }
-}
-
-fn remove_header_ci(headers: &mut Vec<(String, String)>, name: &str) {
-    headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
 }
 
 fn merge_headers_from_py(
     py: Python<'_>,
-    headers: &mut Vec<(String, String)>,
+    headers: &mut HeaderMap,
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<()> {
     if let Ok(ci) = obj.extract::<PyRef<'_, CaseInsensitiveDict>>() {
-        for (k, v) in ci.to_string_pairs(py)? {
-            set_header_ci(headers, &k, v);
+        let extra = ci.to_header_map(py)?;
+        for (k, v) in extra.iter() {
+            headers.insert(k.clone(), v.clone());
         }
         return Ok(());
     }
@@ -129,7 +139,7 @@ fn merge_headers_from_py(
                 remove_header_ci(headers, &name);
             } else {
                 let val = header_token_to_str(py, &v)?;
-                set_header_ci(headers, &name, val);
+                insert_header_pair(py, headers, &name, &val)?;
             }
         }
         return Ok(());
@@ -144,7 +154,7 @@ fn merge_headers_from_py(
                 remove_header_ci(headers, &name);
             } else {
                 let val = header_token_to_str(py, &val_obj)?;
-                set_header_ci(headers, &name, val);
+                insert_header_pair(py, headers, &name, &val)?;
             }
         }
     }
@@ -170,7 +180,7 @@ fn build_body_from_py(
     data: Option<&Bound<'_, PyAny>>,
     json_obj: Option<&Bound<'_, PyAny>>,
     multipart_fields: Option<&Bound<'_, PyList>>,
-    headers: &mut Vec<(String, String)>,
+    headers: &mut HeaderMap,
 ) -> PyResult<RequestBody> {
     let data_is_empty = match data {
         None => true,
@@ -190,8 +200,8 @@ fn build_body_from_py(
         && let Some(j) = json_obj
         && !j.is_none()
     {
-        if !has_header_ci(headers, "content-type") {
-            headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
+        if !headers.contains_key(CONTENT_TYPE) {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
         return Ok(RequestBody::Json(py_to_json_bytes(j)?));
     }

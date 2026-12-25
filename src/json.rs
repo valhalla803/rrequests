@@ -121,11 +121,13 @@ fn write_py_json(buf: &mut Vec<u8>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
     }
     if let Ok(i) = obj.cast::<PyInt>() {
         if let Ok(v) = i.extract::<i64>() {
-            let _ = serde_json::to_writer(&mut *buf, &v);
+            let mut b = itoa::Buffer::new();
+            buf.extend_from_slice(b.format(v).as_bytes());
             return Ok(());
         }
         if let Ok(v) = i.extract::<u64>() {
-            let _ = serde_json::to_writer(&mut *buf, &v);
+            let mut b = itoa::Buffer::new();
+            buf.extend_from_slice(b.format(v).as_bytes());
             return Ok(());
         }
         let s = i.str()?;
@@ -139,7 +141,8 @@ fn write_py_json(buf: &mut Vec<u8>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
                 "Out of range float values are not JSON compliant",
             ));
         }
-        serde_json::to_writer(&mut *buf, &v).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let mut b = ryu::Buffer::new();
+        buf.extend_from_slice(b.format_finite(v).as_bytes());
         return Ok(());
     }
     if let Ok(list) = obj.cast::<PyList>() {

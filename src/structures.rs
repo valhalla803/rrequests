@@ -1,8 +1,11 @@
 use std::sync::RwLock;
 
+use http::{HeaderMap, HeaderName, HeaderValue};
 use pyo3::exceptions::{PyKeyError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
+
+use crate::errors::CoreError;
 
 struct Entry {
     lower: String,
@@ -11,9 +14,12 @@ struct Entry {
 }
 
 /// Native Rust case-insensitive dictionary preserving original key casing and insertion order.
+/// Caches a pre-parsed `http::HeaderMap` so repeated requests on a `Session` avoid
+/// re-allocating and re-parsing headers on every call.
 #[pyclass(module = "rrequests._core", name = "CaseInsensitiveDict", subclass)]
 pub struct CaseInsensitiveDict {
     entries: RwLock<Vec<Entry>>,
+    cached_header_map: RwLock<Option<HeaderMap>>,
 }
 
 impl CaseInsensitiveDict {
@@ -36,6 +42,7 @@ impl CaseInsensitiveDict {
         }
         Ok(Self {
             entries: RwLock::new(entries),
+            cached_header_map: RwLock::new(None),
         })
     }
 
@@ -57,9 +64,58 @@ impl CaseInsensitiveDict {
         Ok(out)
     }
 
+    pub fn to_header_map(&self, py: Python<'_>) -> PyResult<HeaderMap> {
+        if let Ok(cache) = self.cached_header_map.read()
+            && let Some(ref map) = *cache
+        {
+            return Ok(map.clone());
+        }
+
+        let guard = self.entries.read().expect("CaseInsensitiveDict lock poisoned");
+        let mut map = HeaderMap::with_capacity(guard.len());
+        for e in guard.iter() {
+            let val_obj = e.value.bind(py);
+            if val_obj.is_none() {
+                continue;
+            }
+            let h_name = HeaderName::from_bytes(e.lower.as_bytes()).map_err(|err| {
+                CoreError::InvalidHeader(format!("Invalid header name '{}': {err}", e.original))
+                    .into_py_err(py)
+            })?;
+            let h_val = if let Ok(s) = val_obj.cast::<pyo3::types::PyString>() {
+                HeaderValue::from_str(&s.to_cow()?)
+            } else {
+                let s = val_obj.str()?;
+                HeaderValue::from_str(&s.to_cow()?)
+            }
+            .map_err(|err| {
+                CoreError::InvalidHeader(format!(
+                    "Invalid header value for '{}': {err}",
+                    e.original
+                ))
+                .into_py_err(py)
+            })?;
+            map.insert(h_name, h_val);
+        }
+        drop(guard);
+
+        if let Ok(mut cache) = self.cached_header_map.write() {
+            *cache = Some(map.clone());
+        }
+        Ok(map)
+    }
+
+    #[inline]
+    fn invalidate_cache(&self) {
+        if let Ok(mut cache) = self.cached_header_map.write() {
+            *cache = None;
+        }
+    }
+
     pub fn empty() -> Self {
         Self {
             entries: RwLock::new(Vec::new()),
+            cached_header_map: RwLock::new(None),
         }
     }
 
@@ -90,6 +146,7 @@ impl CaseInsensitiveDict {
             .collect();
         Self {
             entries: RwLock::new(entries),
+            cached_header_map: RwLock::new(None),
         }
     }
 
@@ -106,6 +163,8 @@ impl CaseInsensitiveDict {
                 value,
             });
         }
+        drop(guard);
+        self.invalidate_cache();
     }
 }
 
@@ -120,6 +179,7 @@ impl CaseInsensitiveDict {
     ) -> PyResult<Self> {
         let dict = Self {
             entries: RwLock::new(Vec::new()),
+            cached_header_map: RwLock::new(None),
         };
         dict.update(py, data, kwargs)?;
         Ok(dict)
@@ -146,6 +206,8 @@ impl CaseInsensitiveDict {
         if guard.len() == before {
             return Err(PyKeyError::new_err(key.to_owned()));
         }
+        drop(guard);
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -206,6 +268,8 @@ impl CaseInsensitiveDict {
         let mut guard = self.entries.write().expect("CaseInsensitiveDict lock poisoned");
         if let Some(pos) = guard.iter().position(|e| e.lower == lower) {
             let entry = guard.remove(pos);
+            drop(guard);
+            self.invalidate_cache();
             return Ok(entry.value);
         }
         if args.len() == 1 {
@@ -233,6 +297,8 @@ impl CaseInsensitiveDict {
             original: key,
             value: val,
         });
+        drop(guard);
+        self.invalidate_cache();
         ret
     }
 
@@ -241,6 +307,7 @@ impl CaseInsensitiveDict {
             .write()
             .expect("CaseInsensitiveDict lock poisoned")
             .clear();
+        self.invalidate_cache();
     }
 
     pub fn keys(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
@@ -347,6 +414,7 @@ impl CaseInsensitiveDict {
             .collect();
         Self {
             entries: RwLock::new(cloned),
+            cached_header_map: RwLock::new(None),
         }
     }
 
