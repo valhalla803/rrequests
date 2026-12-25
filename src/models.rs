@@ -1239,8 +1239,15 @@ impl Response {
     }
 
     fn __await__(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let models_mod = py.import("rrequests.models")?;
-        let coro = models_mod.call_method1("_await_response", (slf,))?;
+        static AWAIT_FN: std::sync::OnceLock<Py<PyAny>> = std::sync::OnceLock::new();
+        let func = if let Some(f) = AWAIT_FN.get() {
+            f.bind(py).clone()
+        } else {
+            let f = py.import("rrequests.models")?.getattr("_await_response")?;
+            let _ = AWAIT_FN.set(f.clone().unbind());
+            f
+        };
+        let coro = func.call1((slf,))?;
         Ok(coro.call_method0("__await__")?.unbind())
     }
 

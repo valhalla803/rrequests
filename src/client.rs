@@ -520,36 +520,39 @@ async fn execute_request(client: Client, mut spec: RequestSpec) -> Result<Arc<Re
 
     for hop in 0..=spec.max_redirects {
         let hop_started = Instant::now();
-        let current_origin = url_origin(&spec.url);
-        let applicable_cookies: Vec<(String, String)> = hop_cookies
-            .iter()
-            .filter(|(origin, _, _)| origin == &current_origin)
-            .map(|(_, k, v)| (k.clone(), v.clone()))
-            .collect();
+        let applicable_cookies: Vec<(String, String)> = if hop_cookies.is_empty() {
+            Vec::new()
+        } else {
+            let current_origin = url_origin(&spec.url);
+            hop_cookies
+                .iter()
+                .filter(|(origin, _, _)| origin == &current_origin)
+                .map(|(_, k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
 
         let (resp, _send_elapsed) = send_with_retries(&client, &spec, &applicable_cookies).await?;
 
         let status = resp.status();
         let status_code = status.as_u16();
-        let reason = status.canonical_reason().unwrap_or("").to_owned();
+        let reason = status.canonical_reason().unwrap_or("");
         let final_url = resp.url().to_string();
 
-        let mut headers = Vec::with_capacity(resp.headers().len());
+        let headers = resp.headers().clone();
         let mut set_cookies = Vec::new();
-        for (name, value) in resp.headers().iter() {
-            let val_str = String::from_utf8_lossy(value.as_bytes()).into_owned();
-            if name == SET_COOKIE {
+        if headers.contains_key(SET_COOKIE) {
+            let current_origin = url_origin(&spec.url);
+            for value in headers.get_all(SET_COOKIE) {
+                let val_str = String::from_utf8_lossy(value.as_bytes()).into_owned();
                 if let Some((k, v)) = parse_simple_cookie_pair(&val_str) {
                     hop_cookies.retain(|(orig, ek, _)| !(orig == &current_origin && ek == &k));
                     hop_cookies.push((current_origin.clone(), k, v));
                 }
-                set_cookies.push(val_str.clone());
+                set_cookies.push(val_str);
             }
-            headers.push((name.as_str().to_owned(), val_str));
         }
 
-        let location = resp
-            .headers()
+        let location = headers
             .get(LOCATION)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_owned());

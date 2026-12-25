@@ -64,6 +64,50 @@ pub fn _resolve_py_future(
     Ok(())
 }
 
+static GET_RUNNING_LOOP: OnceLock<Py<PyAny>> = OnceLock::new();
+static RESOLVE_PY_FUTURE: OnceLock<Py<PyAny>> = OnceLock::new();
+
+fn get_running_loop<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    let getter = if let Some(f) = GET_RUNNING_LOOP.get() {
+        f.bind(py).clone()
+    } else {
+        let f = py.import("asyncio")?.getattr("get_running_loop")?;
+        let _ = GET_RUNNING_LOOP.set(f.clone().unbind());
+        f
+    };
+    getter.call0().map_err(|_| {
+        PyRuntimeError::new_err("no running asyncio event loop; use inside an async function")
+    })
+}
+
+fn get_resolver<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    if let Some(f) = RESOLVE_PY_FUTURE.get() {
+        return Ok(f.bind(py).clone());
+    }
+    let f = py.import("rrequests._core")?.getattr("_resolve_py_future")?;
+    let _ = RESOLVE_PY_FUTURE.set(f.clone().unbind());
+    Ok(f)
+}
+
+/// Returns an already-completed `asyncio.Future` on the running loop without spawning a Tokio task.
+pub fn ready_asyncio_future(
+    py: Python<'_>,
+    result: Result<Py<PyAny>, CoreError>,
+) -> PyResult<Py<PyAny>> {
+    let event_loop = get_running_loop(py)?;
+    let py_future = event_loop.call_method0("create_future")?;
+    match result {
+        Ok(val) => {
+            py_future.call_method1("set_result", (val,))?;
+        }
+        Err(err) => {
+            let py_err = err.into_py_err(py);
+            py_future.call_method1("set_exception", (py_err.into_value(py),))?;
+        }
+    }
+    Ok(py_future.unbind())
+}
+
 /// Bridges a Tokio future into a Python `asyncio.Future` without blocking the event loop.
 pub fn spawn_asyncio_future<F, T, C>(
     py: Python<'_>,
@@ -75,12 +119,9 @@ where
     T: Send + 'static,
     C: FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
 {
-    let asyncio = py.import("asyncio")?;
-    let event_loop = asyncio.call_method0("get_running_loop").map_err(|_| {
-        PyRuntimeError::new_err("no running asyncio event loop; use inside an async function")
-    })?;
+    let event_loop = get_running_loop(py)?;
     let py_future = event_loop.call_method0("create_future")?;
-    let resolver = py.import("rrequests._core")?.getattr("_resolve_py_future")?;
+    let resolver = get_resolver(py)?;
 
     let loop_handle = event_loop.unbind();
     let fut_handle = py_future.clone().unbind();

@@ -124,11 +124,8 @@ fn default_hooks_dict<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     Ok(d)
 }
 
-fn has_response_hooks(hooks: &Bound<'_, PyAny>) -> bool {
-    if hooks.is_none() {
-        return false;
-    }
-    if let Ok(val) = hooks.call_method1("get", ("response",)) {
+fn has_response_hooks(hooks: &Bound<'_, PyDict>) -> bool {
+    if let Ok(Some(val)) = hooks.get_item("response") {
         return val.is_truthy().unwrap_or(false);
     }
     false
@@ -166,6 +163,7 @@ pub struct Session {
     pub _owns_client: bool,
     #[pyo3(get, set)]
     pub _client: Py<NativeClient>,
+    has_custom_adapters: bool,
 }
 
 impl Session {
@@ -223,6 +221,7 @@ impl Session {
             _auto_async_override: auto_async,
             _owns_client: owns_client,
             _client: client,
+            has_custom_adapters: false,
         })
     }
 
@@ -292,6 +291,7 @@ impl Session {
         }
         self._owns_client = true;
         self._client = Py::new(py, NativeClient::new(py)?)?;
+        self.has_custom_adapters = true;
         Ok(())
     }
 
@@ -319,7 +319,8 @@ impl Session {
         Ok(sess_mod.call_method1("_aexit_session", (slf,))?.unbind())
     }
 
-    pub fn mount(&self, py: Python<'_>, prefix: &str, adapter: &Bound<'_, PyAny>) -> PyResult<()> {
+    pub fn mount(&mut self, py: Python<'_>, prefix: &str, adapter: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.has_custom_adapters = true;
         let adapters = self.adapters.bind(py);
         adapters.set_item(prefix, adapter)?;
         let mut to_move: Vec<String> = Vec::new();
@@ -573,11 +574,11 @@ impl Session {
         let mut auth_pair = extract_basic_auth_pair(py, eff_auth_py.bind(py))?;
         let has_custom_auth = !eff_auth_py.is_none(py) && auth_pair.is_none();
         let has_hooks = hooks.is_some_and(|h| !h.is_none() && h.is_truthy().unwrap_or(false))
-            || has_response_hooks(s.hooks.bind(py).as_any());
+            || has_response_hooks(s.hooks.bind(py));
         let has_files = files.is_some_and(|f| !f.is_none());
 
         if !has_files && !has_custom_auth && !has_hooks {
-            let adapter_opt = if url.contains("://") {
+            let adapter_opt = if s.has_custom_adapters && url.contains("://") {
                 Some(s.get_adapter(py, url)?)
             } else {
                 None
@@ -621,8 +622,14 @@ impl Session {
 
                 let has_req_cookies =
                     cookies.is_some_and(|c| !c.is_none() && c.is_truthy().unwrap_or(false));
-                let sess_cookies_len = s.cookies.bind(py).len().unwrap_or(0);
-                let cookie_hdr: Option<String> = if has_req_cookies || sess_cookies_len > 0 {
+                let has_sess_cookies = match s.cookies.bind(py).getattr("_cookies") {
+                    Ok(inner) => match inner.cast::<PyDict>() {
+                        Ok(d) => !d.is_empty(),
+                        Err(_) => s.cookies.bind(py).len().unwrap_or(0) > 0,
+                    },
+                    Err(_) => s.cookies.bind(py).len().unwrap_or(0) > 0,
+                };
+                let cookie_hdr: Option<String> = if has_req_cookies || has_sess_cookies {
                     let cookies_mod = py.import("rrequests.cookies")?;
                     let jar = if has_req_cookies {
                         let jar_cls = cookies_mod.getattr("RequestsCookieJar")?;

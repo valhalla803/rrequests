@@ -8,9 +8,11 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
+use http::HeaderMap;
+use http::header::{CONTENT_TYPE, LOCATION};
 use crate::errors::CoreError;
 use crate::json::json_bytes_to_py;
-use crate::runtime::{runtime, spawn_asyncio_future};
+use crate::runtime::{ready_asyncio_future, runtime, spawn_asyncio_future};
 
 pub enum BodyState {
     Buffered(Bytes),
@@ -24,9 +26,9 @@ pub enum BodyState {
 
 pub struct ResponseData {
     pub status_code: u16,
-    pub reason: String,
+    pub reason: &'static str,
     pub url: String,
-    pub headers: Vec<(String, String)>,
+    pub headers: HeaderMap,
     pub set_cookies: Vec<String>,
     pub elapsed_secs: f64,
     pub history: Vec<Arc<ResponseData>>,
@@ -34,12 +36,17 @@ pub struct ResponseData {
 }
 
 impl ResponseData {
+    pub fn header_pairs(&self) -> Vec<(String, String)> {
+        let mut out = Vec::with_capacity(self.headers.len());
+        for (name, value) in self.headers.iter() {
+            let val_str = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            out.push((name.as_str().to_owned(), val_str));
+        }
+        out
+    }
+
     pub fn header_encoding(&self) -> Option<String> {
-        let ct = self
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.as_str())?;
+        let ct = self.headers.get(CONTENT_TYPE)?.to_str().ok()?;
 
         for part in ct.split(';').skip(1) {
             let trimmed = part.trim();
@@ -206,21 +213,34 @@ impl ResponseSlot {
         }
     }
 
+    #[inline]
+    pub fn try_get_ready(&self) -> Option<Result<Arc<ResponseData>, CoreError>> {
+        let guard = self.state.read().expect("response slot lock poisoned");
+        match &*guard {
+            SlotState::Ready(res) => Some(res.clone()),
+            SlotState::Pending { rx, .. } => {
+                let cached = rx.borrow().clone();
+                if let Some(res) = cached {
+                    drop(guard);
+                    let mut w = self.state.write().expect("response slot lock poisoned");
+                    *w = SlotState::Ready(res.clone());
+                    Some(res)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     pub async fn wait(&self) -> Result<Arc<ResponseData>, CoreError> {
+        if let Some(res) = self.try_get_ready() {
+            return res;
+        }
         let mut rx = {
             let guard = self.state.read().expect("response slot lock poisoned");
             match &*guard {
                 SlotState::Ready(res) => return res.clone(),
-                SlotState::Pending { rx, .. } => {
-                    let cached = rx.borrow().clone();
-                    if let Some(res) = cached {
-                        drop(guard);
-                        let mut w = self.state.write().expect("response slot lock poisoned");
-                        *w = SlotState::Ready(res.clone());
-                        return res;
-                    }
-                    rx.clone()
-                }
+                SlotState::Pending { rx, .. } => rx.clone(),
             }
         };
 
@@ -255,7 +275,11 @@ impl NativeResponse {
         }
     }
 
+    #[inline]
     fn resolve_data(&self, py: Python<'_>) -> PyResult<Arc<ResponseData>> {
+        if let Some(res) = self.slot.try_get_ready() {
+            return res.map_err(|e| e.into_py_err(py));
+        }
         let slot = self.slot.clone();
         let res = py.detach(move || runtime().block_on(slot.wait()));
         res.map_err(|e| e.into_py_err(py))
@@ -279,6 +303,9 @@ impl NativeResponse {
     }
 
     pub fn resolve_async(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        if let Some(res) = self.slot.try_get_ready() {
+            return ready_asyncio_future(py, res.map(|_| py.None()));
+        }
         let slot = self.slot.clone();
         spawn_asyncio_future(
             py,
@@ -297,7 +324,7 @@ impl NativeResponse {
 
     #[getter]
     pub fn reason(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(self.resolve_data(py)?.reason.clone())
+        Ok(self.resolve_data(py)?.reason.to_owned())
     }
 
     #[getter]
@@ -307,7 +334,7 @@ impl NativeResponse {
 
     #[getter]
     pub fn headers(&self, py: Python<'_>) -> PyResult<Vec<(String, String)>> {
-        Ok(self.resolve_data(py)?.headers.clone())
+        Ok(self.resolve_data(py)?.header_pairs())
     }
 
     pub fn headers_dict(
@@ -315,7 +342,8 @@ impl NativeResponse {
         py: Python<'_>,
     ) -> PyResult<crate::structures::CaseInsensitiveDict> {
         let data = self.resolve_data(py)?;
-        crate::structures::CaseInsensitiveDict::from_string_pairs(py, &data.headers)
+        let pairs = data.header_pairs();
+        crate::structures::CaseInsensitiveDict::from_string_pairs(py, &pairs)
     }
 
     #[getter]
@@ -353,20 +381,14 @@ impl NativeResponse {
     #[getter]
     pub fn is_redirect(&self, py: Python<'_>) -> PyResult<bool> {
         let data = self.resolve_data(py)?;
-        let has_loc = data
-            .headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("location"));
+        let has_loc = data.headers.contains_key(LOCATION);
         Ok(has_loc && matches!(data.status_code, 301 | 302 | 303 | 307 | 308))
     }
 
     #[getter]
     pub fn is_permanent_redirect(&self, py: Python<'_>) -> PyResult<bool> {
         let data = self.resolve_data(py)?;
-        let has_loc = data
-            .headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("location"));
+        let has_loc = data.headers.contains_key(LOCATION);
         Ok(has_loc && matches!(data.status_code, 301 | 308))
     }
 
