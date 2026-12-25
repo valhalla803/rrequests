@@ -10,7 +10,7 @@
   <a href="https://github.com/valhalla803/rrequests/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/valhalla803/rrequests/ci.yml?style=for-the-badge&label=CI" alt="CI Status" /></a>
   <a href="https://github.com/valhalla803/rrequests/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-0EA5E9?style=for-the-badge" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/Rust-86%25%20Core-E86124?style=for-the-badge&logo=rust&logoColor=white" alt="86% Rust Core" />
-  <img src="https://img.shields.io/badge/Python-3.10%E2%80%933.14-1E3A5F?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+" />
+  <img src="https://img.shields.io/badge/Python-3.9%E2%80%933.14-1E3A5F?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.9+" />
   <img src="https://img.shields.io/badge/PyO3-0.29-06B6D4?style=for-the-badge" alt="PyO3 0.29" />
 </p>
 
@@ -51,13 +51,14 @@ Python's `requests` library set the gold standard for developer ergonomics, but 
 | **Drop-in `requests` API** | `get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `request`, `Session`, `Request`, `PreparedRequest`, `Response`, `Response.raw`, `codes`, `hooks`, `structures`, `exceptions`, `utils`, `certs`, `help`, `packages`, and `pickle`. |
 | **Transparent `auto_async`** | Set `rrequests.auto_async = True` (globally, per `Session`, or via `with rrequests.auto_async_mode():`) to execute sync calls concurrently in Rust. |
 | **Native `async` / `await`** | `AsyncSession`, `arequest`/`aget`/`apost`/`aput`/`apatch`/`adelete`/`ahead`/`aoptions`, `aread()`, `atext()`, `ajson()`, `aiter_content()`, `aiter_lines()`. |
-| **Zero-Copy Rust JSON** | Serializes Python objects directly into UTF-8 JSON bytes and deserializes directly into Python objects via `serde::de::DeserializeSeed` with zero intermediate DOM allocation. |
+| **Zero-Copy Rust JSON** | Serializes Python objects directly into UTF-8 JSON bytes using `itoa` & `ryu` and deserializes directly into Python objects via `serde::de::DeserializeSeed` with zero intermediate DOM allocation. |
+| **Cached `HeaderMap` & Fat LTO** | Pre-parsed `http::HeaderMap` cached inside `CaseInsensitiveDict`, lock-free `default_client` fast path, direct Rust dispatch on `Session` shortcuts, and full `lto = "fat"` release builds. |
 | **Non-Blocking `sleep`** | `rrequests.sleep(s)` yields via Tokio inside `asyncio` (`await rrequests.sleep(1)`) and releases the GIL in sync code so background tasks never freeze. |
 | **Modern HTTP & TLS** | Pooled HTTP/1.1 & HTTP/2 via `reqwest` + `hyper`, `rustls` TLS (no OpenSSL), `TCP_NODELAY`, automatic `gzip`/`brotli`/`deflate` decompression. |
 | **Rust-Side Retries** | `HTTPAdapter(max_retries=...)` accepts `int`, `rrequests.Retry`, or `urllib3.util.retry.Retry` with exponential backoff and `Retry-After` executed in Tokio. |
 | **Streaming Uploads & Downloads** | Backpressured chunked uploads (`data=generator()`), streaming downloads (`iter_content`, `iter_lines`, `aiter_content`, `aiter_lines`), and file-like `r.raw` (`shutil.copyfileobj`). |
 | **Full Auth & Proxy Support** | Basic, Proxy, sync & async Digest (MD5/SHA-1/SHA-256/SHA-512), `.netrc`, URL-embedded credentials, per-host proxies (`http://host`), SOCKS5, and CIDR `no_proxy` matching. |
-| **Cross-Platform Wheels** | Automated CI builds for 16 targets: Linux (`x86_64`, `i686`, `aarch64`, `armv7`), musllinux, Windows (`x64`, `x86`, `aarch64`), macOS (`x86_64`, `aarch64`), and Android / Termux (`arm64`, `armv7`). |
+| **Cross-Platform Wheels** | Automated CI builds for Python `3.9–3.14` (`abi3`) across 16+ targets: Linux (`x86_64`, `i686`, `aarch64`, `armv7`), musllinux, Windows (`x64`, `x86`, `aarch64`), macOS (`x86_64`, `aarch64`), and Android (Termux & Pydroid 3, 32-bit & 64-bit). |
 
 ---
 
@@ -111,21 +112,17 @@ Measured locally via `python benchmarks/bench.py` (`Linux x86_64`, `Python 3.12.
 
 ## Installation
 
-### Prebuilt Wheels (GitHub Releases)
+### Universal Prebuilt Wheel Install (All OS, Termux & Pydroid 3)
 
-Download the wheel for your OS and architecture from [GitHub Releases](https://github.com/valhalla803/rrequests/releases):
+`pip` automatically detects your OS, CPU architecture (32-bit or 64-bit), and Python version (`3.9–3.14`) from [GitHub Releases](https://github.com/valhalla803/rrequests/releases):
 
 ```bash
-# Example: Linux x86_64
-pip install https://github.com/valhalla803/rrequests/releases/download/v0.1.0/rrequests-0.1.0-cp310-abi3-manylinux_2_17_x86_64.whl
-
-# Example: Android / Termux (ARM64)
-pip install https://github.com/valhalla803/rrequests/releases/download/v0.1.0/rrequests-0.1.0-cp310-abi3-android_24_arm64_v8a.whl
+pip install --no-index --find-links https://github.com/valhalla803/rrequests/releases/expanded_assets/v0.1.0 rrequests
 ```
 
 ### Building from Source
 
-Requires Rust (stable), Python `>= 3.10`, and `maturin`:
+Requires Rust (stable), Python `>= 3.9`, and `maturin`:
 
 ```bash
 git clone https://github.com/valhalla803/rrequests.git
