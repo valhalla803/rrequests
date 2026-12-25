@@ -1,10 +1,30 @@
 from __future__ import annotations
 
+import os
+import sys
 from json import JSONDecodeError as _StdJSONDecodeError
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .models import PreparedRequest, Request, Response
+
+_RESET = "\x1b[0m"
+_BOLD = "\x1b[1m"
+_BOLD_RED = "\x1b[1;31m"
+_BOLD_YELLOW = "\x1b[1;33m"
+_BOLD_BLUE = "\x1b[1;34m"
+_BOLD_CYAN = "\x1b[1;36m"
+
+
+def _use_color() -> bool:
+    if os.environ.get("NO_COLOR") is not None or os.environ.get("TERM") == "dumb":
+        return False
+    if os.environ.get("FORCE_COLOR") or os.environ.get("CLICOLOR_FORCE"):
+        return True
+    return bool(
+        (hasattr(sys.stderr, "isatty") and sys.stderr.isatty())
+        or (hasattr(sys.stdout, "isatty") and sys.stdout.isatty())
+    )
 
 
 def _format_rustc_diagnostic(
@@ -18,16 +38,21 @@ def _format_rustc_diagnostic(
     causes: list[str] | None = None,
     hint: str | None = None,
     snippet: tuple[int, int, str, str] | None = None,
+    color: bool | None = None,
 ) -> str:
-    lines = [f"error[{code}]: {cls_name} — {message}"]
+    use_color = _use_color() if color is None else color
+    c = (lambda style, text: f"{style}{text}{_RESET}") if use_color else (lambda _s, text: text)
+
+    lines = [
+        f"{c(_BOLD_RED, f'error[{code}]')}{c(_BOLD, f': {cls_name} — {message}')}"
+    ]
     if url:
         loc = f"{method} {url}" if method else url
-        lines.append(f"  --> {loc}")
+        lines.append(f"  {c(_BOLD_BLUE, '-->')} {loc}")
     if snippet is not None:
         lineno, colno, line_text, label = snippet
         gutter = str(lineno)
         pad = " " * len(gutter)
-        # Keep very long single-line JSON readable around the error column
         display_line = line_text
         caret_col = max(colno - 1, 0)
         if len(display_line) > 100:
@@ -37,17 +62,18 @@ def _format_rustc_diagnostic(
             suffix = "..." if end < len(display_line) else ""
             display_line = f"{prefix}{display_line[start:end]}{suffix}"
             caret_col = (caret_col - start) + len(prefix)
-        lines.append(f"  {pad} |")
-        lines.append(f"  {gutter} | {display_line}")
-        lines.append(f"  {pad} | {' ' * caret_col}^ {label}")
+        bar = c(_BOLD_BLUE, "|")
+        lines.append(f"  {pad} {bar}")
+        lines.append(f"  {c(_BOLD_BLUE, gutter)} {bar} {display_line}")
+        lines.append(f"  {pad} {bar} {' ' * caret_col}{c(_BOLD_RED, f'^ {label}')}")
     if status_code is not None:
-        lines.append(f"  = status: {status_code}")
+        lines.append(f"  {c(_BOLD_YELLOW, '= status:')} {status_code}")
     if causes:
         for i, cause in enumerate(causes):
-            prefix = "  = cause: " if i == 0 else "  = caused by: "
-            lines.append(f"{prefix}{cause}")
+            tag = "= cause:" if i == 0 else "= caused by:"
+            lines.append(f"  {c(_BOLD_YELLOW, tag)} {cause}")
     if hint:
-        lines.append(f"  = help: {hint}")
+        lines.append(f"  {c(_BOLD_CYAN, '= help:')} {hint}")
     return "\n".join(lines)
 
 
@@ -128,7 +154,7 @@ class RequestException(IOError):
             return self.status_code == 429 or self.status_code >= 500
         return False
 
-    def format_diagnostic(self) -> str:
+    def format_diagnostic(self, *, color: bool | None = None) -> str:
         return _format_rustc_diagnostic(
             code=self.code,
             cls_name=self.__class__.__name__,
@@ -138,6 +164,7 @@ class RequestException(IOError):
             status_code=self.status_code,
             causes=self.causes,
             hint=self.hint,
+            color=color,
         )
 
     def __str__(self) -> str:
@@ -162,7 +189,7 @@ class JSONDecodeError(InvalidJSONError, _StdJSONDecodeError):
         _StdJSONDecodeError.__init__(self, *args)
         InvalidJSONError.__init__(self, *self.args, **kwargs)
 
-    def format_diagnostic(self) -> str:
+    def format_diagnostic(self, *, color: bool | None = None) -> str:
         doc_lines = self.doc.splitlines() if self.doc else []
         snippet = None
         if doc_lines and 1 <= self.lineno <= len(doc_lines):
@@ -177,6 +204,7 @@ class JSONDecodeError(InvalidJSONError, _StdJSONDecodeError):
             causes=self.causes,
             hint=self.hint,
             snippet=snippet,
+            color=color,
         )
 
     def __str__(self) -> str:

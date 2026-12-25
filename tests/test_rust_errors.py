@@ -64,3 +64,9 @@ def test_rustc_style_json_decode_and_connection_diagnostics(http_server: str) ->
     assert cerr.is_retryable is True
     assert "error[E0101]: ConnectionError" in str(cerr)
     assert "= help:" in str(cerr)
+
+    colored = cerr.format_diagnostic(color=True)
+    assert "\x1b[1;31merror[E0101]\x1b[0m" in colored
+    assert "\x1b[1;36m= help:\x1b[0m" in colored
+    plain = cerr.format_diagnostic(color=False)
+    assert "\x1b[" not in plain
