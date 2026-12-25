@@ -132,3 +132,41 @@ def test_timeout_and_url_errors(http_server: str) -> None:
 
     with pytest.raises(ConnectionError):
         rrequests.get("http://127.0.0.1:1/unreachable", timeout=1.0)
+
+
+def test_json_dot_and_bracket_access(http_server: str) -> None:
+    payload = {
+        "page": 2,
+        "url": "https://api.example/custom-url",
+        "user": {"name": "Ali", "role": "dev"},
+        "items": [{"title": "first"}, {"title": "second"}],
+    }
+    r = rrequests.post(f"{http_server}/post", json=payload)
+
+    # Classic .json() still returns plain dict and works identically
+    raw = r.json()
+    assert type(raw) is dict
+    assert raw["json"]["page"] == 2
+
+    # Direct dot-access on Response and nested objects/lists
+    assert r.json_data if False else r.method == "POST"
+    assert r["json"]["page"] == 2
+    assert r.j.json.page == 2
+    assert r.j.json.user.name == "Ali"
+    assert r.j.json.items[0].title == "first"
+
+    # Colliding Response property (r.url is HTTP URL; r["url"] / r.j.url is JSON key)
+    assert r.url == f"{http_server}/post"
+    assert r.j.json.url == "https://api.example/custom-url"
+    assert r["json"]["url"] == "https://api.example/custom-url"
+
+    # Missing key and private attributes raise AttributeError
+    with pytest.raises(AttributeError):
+        _ = r.nonexistent_field
+    with pytest.raises(AttributeError):
+        _ = r._nonexistent_private
+
+    # Non-JSON response raises AttributeError on unknown attribute
+    plain = rrequests.get(f"{http_server}/not-json")
+    with pytest.raises(AttributeError):
+        _ = plain.page

@@ -911,6 +911,7 @@ pub struct Response {
     #[pyo3(get, set)]
     pub _content_consumed: bool,
     pub _raw_stream: Option<Py<PyAny>>,
+    pub _json_dot_cache: Option<Py<PyAny>>,
 }
 
 impl Response {
@@ -942,6 +943,7 @@ impl Response {
             _content_cache: None,
             _content_consumed: false,
             _raw_stream: None,
+            _json_dot_cache: None,
         }
     }
 
@@ -1051,6 +1053,7 @@ impl Response {
             _content_cache: None,
             _content_consumed: false,
             _raw_stream: None,
+            _json_dot_cache: None,
         }
     }
 
@@ -1125,6 +1128,7 @@ impl Response {
             _content_cache: Some(content),
             _content_consumed: true,
             _raw_stream: None,
+            _json_dot_cache: None,
         };
         Py::new(py, snap)
     }
@@ -1151,6 +1155,7 @@ impl Response {
         self._content_cache = o._content_cache.as_ref().map(|x| x.clone_ref(py));
         self._content_consumed = o._content_consumed;
         self._raw_stream = None;
+        self._json_dot_cache = None;
     }
 
     fn __getstate__<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -1187,6 +1192,7 @@ impl Response {
         self._hooks = None;
         self._send_kwargs = None;
         self._raw_stream = None;
+        self._json_dot_cache = None;
         self._resolved = true;
         self._encoding_set = true;
         self._content_consumed = true;
@@ -1794,6 +1800,56 @@ impl Response {
             return Err(PyErr::from_value(http_err.call((msg,), Some(&kw))?));
         }
         Ok(())
+    }
+
+    #[getter]
+    fn j(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        if let Some(ref cached) = slf.borrow()._json_dot_cache {
+            return Ok(cached.clone_ref(py));
+        }
+        let parsed = Self::json(slf, py, None)?;
+        static WRAP_FN: std::sync::OnceLock<Py<PyAny>> = std::sync::OnceLock::new();
+        let wrap = if let Some(f) = WRAP_FN.get() {
+            f.bind(py).clone()
+        } else {
+            let f = py.import("rrequests.models")?.getattr("_wrap_json")?;
+            let _ = WRAP_FN.set(f.clone().unbind());
+            f
+        };
+        let wrapped = wrap.call1((parsed,))?.unbind();
+        slf.borrow_mut()._json_dot_cache = Some(wrapped.clone_ref(py));
+        Ok(wrapped)
+    }
+
+    fn __getattr__(slf: &Bound<'_, Self>, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        if name.starts_with('_') {
+            return Err(pyo3::exceptions::PyAttributeError::new_err(format!(
+                "'Response' object has no attribute '{name}'"
+            )));
+        }
+        let Ok(wrapped) = Self::j(slf, py) else {
+            return Err(pyo3::exceptions::PyAttributeError::new_err(format!(
+                "'Response' object has no attribute '{name}'"
+            )));
+        };
+        let obj = wrapped.bind(py);
+        if obj.is_instance_of::<PyDict>()
+            && let Ok(val) = obj.get_item(name)
+        {
+            return Ok(val.unbind());
+        }
+        Err(pyo3::exceptions::PyAttributeError::new_err(format!(
+            "'Response' object has no attribute '{name}'"
+        )))
+    }
+
+    fn __getitem__(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let wrapped = Self::j(slf, py)?;
+        Ok(wrapped.bind(py).get_item(key)?.unbind())
     }
 
     pub fn close(&self, py: Python<'_>) -> PyResult<()> {

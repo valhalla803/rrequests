@@ -14,6 +14,26 @@ from .utils import iter_slices
 REDIRECT_STATI = (301, 302, 303, 307, 308)
 
 
+class _JsonDict(dict):  # type: ignore[type-arg]
+    """dict subclass supporting attribute access (e.g. `obj.items[0].title`)."""
+
+    def __getattribute__(self, name: str) -> Any:
+        if not name.startswith("_") and dict.__contains__(self, name):
+            return dict.__getitem__(self, name)
+        return super().__getattribute__(name)
+
+    def __getattr__(self, name: str) -> Any:
+        raise AttributeError(f"JSON object has no key {name!r}")
+
+
+def _wrap_json(value: Any) -> Any:
+    if isinstance(value, dict):
+        return _JsonDict({k: _wrap_json(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return [_wrap_json(item) for item in value]
+    return value
+
+
 class RawStream(io.RawIOBase):
     """File-like raw response stream compatible with shutil.copyfileobj(r.raw, dst)."""
 

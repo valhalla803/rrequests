@@ -139,16 +139,27 @@ python benchmarks/bench.py
 
 ## Usage Guide
 
-### 1. Drop-in Replacement for `requests`
+### 1. Drop-in Replacement & Direct JSON Dot-Access
 
-Change one import line — existing code works unchanged:
+Change one import line — existing code works unchanged, and you can also read JSON fields directly with dot or bracket access:
 
 ```python
 import rrequests as requests
 
-r = requests.get("https://httpbin.org/get", params={"q": "rust"})
+r = requests.get("https://api.example.com/mangas", params={"page": 0})
 r.raise_for_status()
-print(r.status_code, r.json())
+
+# Classic requests style works identically
+print(r.json()["page"])
+
+# Or access JSON keys directly (nested objects and lists supported)
+print(r.page)
+print(r.items[0].title)
+
+# If a JSON key collides with a Response attribute (e.g. "url"), use r["url"] or r.j.url
+print(r.url)      # HTTP request URL
+print(r["url"])   # JSON "url" field
+print(r.j.url)    # JSON "url" field via dot-access
 ```
 
 ### 2. Transparent `auto_async` (Sync Code, Concurrent Execution)
