@@ -203,7 +203,7 @@ fn build_body_from_py(
         if !headers.contains_key(CONTENT_TYPE) {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
-        return Ok(RequestBody::Json(py_to_json_bytes(j)?));
+        return Ok(RequestBody::Json(bytes::Bytes::from(py_to_json_bytes(j)?)));
     }
 
     if let Some(mf) = multipart_fields {
@@ -218,13 +218,15 @@ fn build_body_from_py(
     }
 
     if let Ok(b) = d.cast::<PyBytes>() {
-        return Ok(RequestBody::Raw(b.as_bytes().to_vec()));
+        return Ok(RequestBody::Raw(bytes::Bytes::copy_from_slice(b.as_bytes())));
     }
     if let Ok(ba) = d.cast::<PyByteArray>() {
-        return Ok(RequestBody::Raw(ba.to_vec()));
+        return Ok(RequestBody::Raw(bytes::Bytes::from(ba.to_vec())));
     }
     if let Ok(s) = d.cast::<PyString>() {
-        return Ok(RequestBody::Raw(s.to_cow()?.as_bytes().to_vec()));
+        return Ok(RequestBody::Raw(bytes::Bytes::copy_from_slice(
+            s.to_cow()?.as_bytes(),
+        )));
     }
     if d.hasattr("read")? {
         return Ok(RequestBody::Stream(Arc::new(Mutex::new(Some(
@@ -255,7 +257,9 @@ fn build_body_from_py(
         )))));
     }
 
-    Ok(RequestBody::Raw(d.str()?.to_cow()?.as_bytes().to_vec()))
+    Ok(RequestBody::Raw(bytes::Bytes::copy_from_slice(
+        d.str()?.to_cow()?.as_bytes(),
+    )))
 }
 
 fn collect_form_pairs(

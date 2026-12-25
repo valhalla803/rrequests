@@ -1,4 +1,4 @@
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -6,7 +6,7 @@ use encoding_rs::Encoding;
 use futures_util::future::join_all;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use http::HeaderMap;
 use http::header::{CONTENT_TYPE, LOCATION};
@@ -168,94 +168,81 @@ impl ResponseData {
     }
 }
 
-pub enum SlotState {
-    Pending {
-        rx: watch::Receiver<Option<Result<Arc<ResponseData>, CoreError>>>,
-        abort: tokio::task::AbortHandle,
-    },
-    Ready(Result<Arc<ResponseData>, CoreError>),
-}
-
 pub struct ResponseSlot {
-    state: RwLock<SlotState>,
+    result: OnceLock<Result<Arc<ResponseData>, CoreError>>,
+    notify: Notify,
+    abort: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl ResponseSlot {
     pub fn ready(result: Result<Arc<ResponseData>, CoreError>) -> Arc<Self> {
+        let cell = OnceLock::new();
+        let _ = cell.set(result);
         Arc::new(Self {
-            state: RwLock::new(SlotState::Ready(result)),
+            result: cell,
+            notify: Notify::new(),
+            abort: Mutex::new(None),
         })
     }
 
-    pub fn pending(
-        rx: watch::Receiver<Option<Result<Arc<ResponseData>, CoreError>>>,
-        abort: tokio::task::AbortHandle,
-    ) -> Arc<Self> {
+    pub fn pending() -> Arc<Self> {
         Arc::new(Self {
-            state: RwLock::new(SlotState::Pending { rx, abort }),
+            result: OnceLock::new(),
+            notify: Notify::new(),
+            abort: Mutex::new(None),
         })
     }
 
-    pub fn is_ready(&self) -> bool {
-        let guard = self.state.read().expect("response slot lock poisoned");
-        match &*guard {
-            SlotState::Ready(_) => true,
-            SlotState::Pending { rx, .. } => rx.borrow().is_some(),
+    pub fn set_abort(&self, handle: tokio::task::AbortHandle) {
+        if self.result.get().is_none()
+            && let Ok(mut g) = self.abort.lock()
+        {
+            *g = Some(handle);
         }
     }
 
+    pub fn complete(&self, res: Result<Arc<ResponseData>, CoreError>) {
+        let _ = self.result.set(res);
+        if let Ok(mut g) = self.abort.lock() {
+            *g = None;
+        }
+        self.notify.notify_waiters();
+    }
+
+    #[inline]
+    pub fn is_ready(&self) -> bool {
+        self.result.get().is_some()
+    }
+
     pub fn abort_if_pending(&self) {
-        let guard = self.state.read().expect("response slot lock poisoned");
-        if let SlotState::Pending { rx, abort } = &*guard
-            && rx.borrow().is_none()
+        if self.result.get().is_none()
+            && let Ok(mut g) = self.abort.lock()
+            && let Some(handle) = g.take()
         {
-            abort.abort();
+            handle.abort();
+            let _ = self.result.set(Err(CoreError::Request(
+                "Background HTTP task cancelled".to_owned(),
+            )));
+            self.notify.notify_waiters();
         }
     }
 
     #[inline]
     pub fn try_get_ready(&self) -> Option<Result<Arc<ResponseData>, CoreError>> {
-        let guard = self.state.read().expect("response slot lock poisoned");
-        match &*guard {
-            SlotState::Ready(res) => Some(res.clone()),
-            SlotState::Pending { rx, .. } => {
-                let cached = rx.borrow().clone();
-                if let Some(res) = cached {
-                    drop(guard);
-                    let mut w = self.state.write().expect("response slot lock poisoned");
-                    *w = SlotState::Ready(res.clone());
-                    Some(res)
-                } else {
-                    None
-                }
-            }
-        }
+        self.result.get().cloned()
     }
 
     pub async fn wait(&self) -> Result<Arc<ResponseData>, CoreError> {
-        if let Some(res) = self.try_get_ready() {
-            return res;
-        }
-        let mut rx = {
-            let guard = self.state.read().expect("response slot lock poisoned");
-            match &*guard {
-                SlotState::Ready(res) => return res.clone(),
-                SlotState::Pending { rx, .. } => rx.clone(),
+        loop {
+            if let Some(res) = self.result.get() {
+                return res.clone();
             }
-        };
-
-        let result = match rx.wait_for(|v| v.is_some()).await {
-            Ok(val) => val
-                .clone()
-                .expect("watch predicate guaranteed Some"),
-            Err(_) => Err(CoreError::Request(
-                "Background HTTP task cancelled".to_owned(),
-            )),
-        };
-
-        let mut w = self.state.write().expect("response slot lock poisoned");
-        *w = SlotState::Ready(result.clone());
-        result
+            let notified = self.notify.notified();
+            if let Some(res) = self.result.get() {
+                return res.clone();
+            }
+            notified.await;
+        }
     }
 }
 

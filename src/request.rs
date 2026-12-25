@@ -85,9 +85,9 @@ impl RetryPolicy {
 
 pub enum RequestBody {
     Empty,
-    Raw(Vec<u8>),
+    Raw(bytes::Bytes),
     Form(Vec<(String, String)>),
-    Json(Vec<u8>),
+    Json(bytes::Bytes),
     Multipart(Vec<MultipartField>),
     /// Streaming Python iterator or file-like object, consumed once on demand.
     Stream(Arc<Mutex<Option<Py<PyAny>>>>),

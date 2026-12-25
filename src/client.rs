@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use reqwest::multipart::{Form as MultipartForm, Part as MultipartPart};
 use reqwest::{Body, Certificate, Client, Identity, Proxy, redirect::Policy as RedirectPolicy};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::errors::CoreError;
 use crate::json::py_to_json_bytes;
@@ -106,13 +106,13 @@ impl NativeClient {
         let body = if let Some(mf) = multipart_fields {
             RequestBody::Multipart(extract_multipart_fields(mf)?)
         } else if let Some(j) = json_obj {
-            RequestBody::Json(py_to_json_bytes(j)?)
+            RequestBody::Json(Bytes::from(py_to_json_bytes(j)?))
         } else if let Some(form) = form_fields {
             RequestBody::Form(form)
         } else if let Some(sb) = stream_body {
             RequestBody::Stream(Arc::new(Mutex::new(Some(sb.clone().unbind()))))
         } else if let Some(raw) = body_bytes {
-            RequestBody::Raw(raw)
+            RequestBody::Raw(Bytes::from(raw))
         } else {
             RequestBody::Empty
         };
@@ -162,15 +162,14 @@ impl NativeClient {
         };
 
         if auto_async {
-            let (tx, rx) = watch::channel(None);
+            let slot = ResponseSlot::pending();
+            let slot_bg = slot.clone();
             let handle = runtime().spawn(async move {
                 let res = execute_request(client, spec).await;
-                let _ = tx.send(Some(res));
+                slot_bg.complete(res);
             });
-            return Ok(NativeResponse::from_slot(ResponseSlot::pending(
-                rx,
-                handle.abort_handle(),
-            )));
+            slot.set_abort(handle.abort_handle());
+            return Ok(NativeResponse::from_slot(slot));
         }
 
         let res = py.detach(move || runtime().block_on(execute_request(client, spec)));
@@ -273,15 +272,14 @@ impl NativeClient {
         };
 
         if auto_async {
-            let (tx, rx) = watch::channel(None);
+            let slot = ResponseSlot::pending();
+            let slot_bg = slot.clone();
             let handle = runtime().spawn(async move {
                 let res = execute_request(client, spec).await;
-                let _ = tx.send(Some(res));
+                slot_bg.complete(res);
             });
-            return Ok(NativeResponse::from_slot(ResponseSlot::pending(
-                rx,
-                handle.abort_handle(),
-            )));
+            slot.set_abort(handle.abort_handle());
+            return Ok(NativeResponse::from_slot(slot));
         }
 
         let res = py.detach(move || runtime().block_on(execute_request(client, spec)));
