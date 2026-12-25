@@ -3,11 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import platform
-import socket
+import subprocess
 import sys
-import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -17,48 +16,35 @@ import rrequests
 import urllib3
 
 
-class _FastServer(ThreadingHTTPServer):
-    allow_reuse_address = True
-    request_queue_size = 512
+def _build_and_start_server() -> tuple[subprocess.Popen[str], int]:
+    server_dir = Path(__file__).resolve().parent / "server"
+    bin_name = "rrequests-bench-server.exe" if sys.platform == "win32" else "rrequests-bench-server"
+    binary = server_dir / "target" / "release" / bin_name
+    sources = [server_dir / "Cargo.toml", server_dir / "src" / "main.rs"]
 
-    def process_request(self, request: Any, client_address: Any) -> None:
-        if isinstance(request, socket.socket):
-            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        super().process_request(request, client_address)
-
-
-class _BenchHandler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    small_payload = json.dumps({"ok": True, "items": list(range(50))}).encode("utf-8")
-    small_response = (
-        b"HTTP/1.1 200 OK\r\n"
-        b"Content-Type: application/json\r\n"
-        + f"Content-Length: {len(small_payload)}\r\n".encode("ascii")
-        + b"Connection: keep-alive\r\n\r\n"
-        + small_payload
+    needs_build = not binary.exists() or any(
+        src.stat().st_mtime > binary.stat().st_mtime for src in sources
     )
-
-    def log_message(self, format: str, *args: Any) -> None:
-        return
-
-    def do_GET(self) -> None:
-        if self.path == "/slow":
-            time.sleep(0.05)
-        self.wfile.write(self.small_response)
-        self.wfile.flush()
-
-    def do_POST(self) -> None:
-        length = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(length) if length > 0 else b"{}"
-        resp = (
-            b"HTTP/1.1 200 OK\r\n"
-            b"Content-Type: application/json\r\n"
-            + f"Content-Length: {len(body)}\r\n".encode("ascii")
-            + b"Connection: keep-alive\r\n\r\n"
-            + body
+    if needs_build:
+        subprocess.run(
+            ["cargo", "build", "--release", "--manifest-path", str(server_dir / "Cargo.toml")],
+            check=True,
+            stdout=subprocess.DEVNULL,
         )
-        self.wfile.write(resp)
-        self.wfile.flush()
+
+    proc = subprocess.Popen(
+        [str(binary), "127.0.0.1:0"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None
+    line = proc.stdout.readline().strip()
+    if not line.startswith("PORT="):
+        err = proc.stderr.read() if proc.stderr else ""
+        proc.kill()
+        raise RuntimeError(f"Rust benchmark server failed to start: {line!r} {err}")
+    return proc, int(line.split("=", 1)[1])
 
 
 def _fmt(label: str, elapsed: float, baseline: float, count: int | None = None) -> str:
@@ -68,10 +54,7 @@ def _fmt(label: str, elapsed: float, baseline: float, count: int | None = None) 
 
 
 def main() -> None:
-    server = _FastServer(("127.0.0.1", 0), _BenchHandler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    server_proc, port = _build_and_start_server()
     base = f"http://127.0.0.1:{port}"
 
     n_seq = 500
@@ -293,8 +276,11 @@ def main() -> None:
         print(_fmt("rrequests.Session (sync)", t_rreq_large_sync, t_req_large))
         print(_fmt("rrequests auto_async", t_rreq_large_auto, t_req_large))
     finally:
-        server.shutdown()
-        server.server_close()
+        server_proc.terminate()
+        try:
+            server_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server_proc.kill()
 
 
 if __name__ == "__main__":

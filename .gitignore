@@ -1,4 +1,5 @@
 /target/
+/benchmarks/server/target/
 /.venv/
 /__pycache__/
 *.py[cod]
