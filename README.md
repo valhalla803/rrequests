@@ -292,28 +292,19 @@ with rrequests.Session(cache_ttl=60.0) as s:
     s.clear_cache()
 ```
 
-### 7. Rust-Style `Result` (`Ok` / `Err`) & `rustc`-Style Diagnostics
+### 7. `rustc`-Style Error Diagnostics
 
-Handle errors without `try/except` using native Rust `Ok`/`Err` types, `match`/`case`, `error_for_status()`, and `try_json()`:
+All `rrequests` exceptions remain 100% compatible with `requests.exceptions` while formatting rich `rustc`-style diagnostics with error codes (`E0101`–`E0506`), cause chains, JSON line/column `^` carets, actionable `help:` hints, and structured attributes (`err.code`, `err.kind`, `err.url`, `err.status_code`, `err.causes`, `err.hint`, `err.is_timeout`, `err.is_connect`, `err.is_status`, `err.is_decode`, `err.is_retryable`):
 
 ```python
 import rrequests
-from rrequests import Ok, Err
 
-match rrequests.try_get("https://httpbin.org/status/404", raise_for_status=True):
-    case Ok(resp):
-        print(resp.try_json().unwrap_or({}))
-    case Err(err):
-        print(err)              # rustc-style diagnostic with E0301 code, URL, status, and help hint
-        print(err.code, err.kind, err.is_retryable)
-
-# Chain Rust combinators
-data = (
-    rrequests.try_get("https://httpbin.org/get")
-    .and_then(lambda r: r.error_for_status())
-    .and_then(lambda r: r.try_json())
-    .unwrap_or({})
-)
+try:
+    r = rrequests.get("https://httpbin.org/status/404")
+    r.raise_for_status()
+except rrequests.HTTPError as err:
+    print(err)  # error[E0301]: HTTPError ... --> GET ... = help: ...
+    print(err.code, err.kind, err.is_retryable)
 ```
 
 ---

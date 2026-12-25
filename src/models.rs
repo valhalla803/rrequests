@@ -1714,15 +1714,6 @@ impl Response {
         ))
     }
 
-    #[pyo3(signature = (**kwargs))]
-    fn try_json(
-        slf: &Bound<'_, Self>,
-        py: Python<'_>,
-        kwargs: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<Py<PyAny>> {
-        crate::result::py_result_to_result_obj(py, Self::json(slf, py, kwargs))
-    }
-
     fn aread(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let models_mod = py.import("rrequests.models")?;
         Ok(models_mod.call_method1("_aread_response", (slf,))?.unbind())
@@ -1835,27 +1826,6 @@ impl Response {
             return Err(PyErr::from_value(http_err.call((msg,), Some(&kw))?));
         }
         Ok(())
-    }
-
-    /// Rust `reqwest::Response::error_for_status` equivalent: returns `Ok(self)`
-    /// for 1xx–3xx responses or `Err(HTTPError)` for 4xx/5xx responses without raising.
-    fn error_for_status(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match Self::raise_for_status(slf, py) {
-            Ok(()) => Ok(Py::new(
-                py,
-                crate::result::PyOk {
-                    value: slf.clone().into_any().unbind(),
-                },
-            )?
-            .into_any()),
-            Err(py_err) => Ok(Py::new(
-                py,
-                crate::result::PyErrResult {
-                    error: py_err.into_value(py).into_any(),
-                },
-            )?
-            .into_any()),
-        }
     }
 
     #[getter]
